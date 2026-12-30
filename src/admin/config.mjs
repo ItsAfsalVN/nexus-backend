@@ -5,7 +5,7 @@ import addFormats from 'ajv-formats'
 import { parseDocument } from 'yaml'
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads'
 
-const endpointPattern = /^[A-Za-z][A-Za-z0-9_]{0,159}$/
+export const endpointPattern = /^[A-Za-z][A-Za-z0-9_]{0,159}$/
 export const toolPattern = /^[a-zA-Z0-9_-]{1,64}$/
 export const uuidPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i
 export const slugPattern = /^[a-z0-9]+(?:[-_][a-z0-9]+)*$/

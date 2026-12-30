@@ -25,6 +25,8 @@ Chatbot access requires an active company with a registered Entra tenant and at 
 
 Company administrators can register orchestrations and restrict access under **Permissions** by application role, specific user, or both. Nexus enforces these rules when returning tool definitions to a connector via the configuration API. Custom orchestration execution requires a connector integration. Existing tools that required business classifications deny access until an administrator saves a new permission rule.
 
+Super administrators can set a company's **JDE connection** from its company details. Enter the Orchestrator base URL, including any non-default port and shared path. If account verification uses a different server, set its own base URL. The verification orchestration defaults to `IT_ORCH_AuthenticateUser`. Register and enable that orchestration, or the configured alternative, for the same company before marking the connection configured.
+
 ## Database structure
 
 | Tables | Contents |
@@ -61,6 +63,8 @@ Orchestration writes validate the endpoint as a registered JDE name. Draft 7, 20
 `GET /api/configuration/:companyId?user=<nexus-user-uuid>` is an SDK-independent read-only endpoint. Authenticate it with the tenant's bearer token. The caller must resolve an authenticated user's Nexus ID and use the credential for the authorized company. Nexus verifies that the company is ready for chatbot access and the user has an active membership in its registered tenant. It returns the current versions of active, permitted tools and the company's connector identifier if configured. Restricted access defaults to deny. Populated permission groups must all match, with alternatives within a group. Trusted inputs are omitted from the agent-facing schema.
 
 The future adapter needs to verify identity, company, authorization, confirmed intent, endpoint and complete prepared parameters before execution. It can persist sanitized completion metadata with `recordExecution` in `src/admin/execution-log.mjs`. The registry and sample validator run independently of a live JDE execution or Power Platform resource provisioning. The administration phase does not populate execution records.
+
+The configuration response includes `jdeConnection` for a configured mapping with an active verification orchestration. Its `verificationBaseUrl` falls back to the company base URL. If the verification orchestration is disabled or archived, the API withholds the new connection and its execution tool. The published Copilot Studio agent continues to use its own connector settings for the existing account verification flow.
 
 ## Verification
 

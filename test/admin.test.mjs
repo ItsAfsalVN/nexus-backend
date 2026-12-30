@@ -36,7 +36,7 @@ async function fixture(t) {
   const sqlite = new DatabaseSync(':memory:')
   t.after(() => sqlite.close())
   // Run the same tables and constraints with the engine-specific syntax translated for this test.
-  for (const migration of ['001_admin.sql', '002_company_tenants.sql']) {
+  for (const migration of ['001_admin.sql', '002_company_tenants.sql', '003_company_jde_connection.sql']) {
     const sql = await readFile(new URL('../migrations/' + migration, import.meta.url), 'utf8')
     sqlite.exec(sql.replace(/^\s*KEY \w+ \([^\n]+\),\r?\n/gm, '').replaceAll('CURRENT_TIMESTAMP(3)', 'CURRENT_TIMESTAMP'))
   }
@@ -158,6 +158,18 @@ test('tenant APIs enforce membership, version configuration, and record sanitize
   await assert.rejects(call(northAdmin, 'users' + northScope, enrol(session('Escalation'), 'company_admin')), { status: 403 })
   await call(superAdmin, 'companies/' + north.id + '/mapping', { status: 'configured', tool: 'north_execute' })
   assert.equal((await call(northAdmin, 'companies/' + north.id)).mapping, undefined)
+  const mappingPath = 'companies/' + north.id + '/mapping'
+  const jdeConnection = { baseUrl: 'https://jde.example.test:8443/jderest/v3/orchestrator',
+    verificationBaseUrl: 'https://verify.example.test:9443/jderest/v3/orchestrator', verificationOrchestration: '' }
+  await assert.rejects(call(superAdmin, mappingPath, { status: 'configured', tool: 'north_execute', jdeConnection }), /Register and enable/)
+  await assert.rejects(call(superAdmin, mappingPath, { status: 'pending', tool: 'north_execute',
+    jdeConnection: { ...jdeConnection, baseUrl: 'https://user:password@jde.example.test' } }), /without credentials/)
+  const verification = await call(northAdmin, 'orchestrations' + northScope, {
+    ...draft, endpoint: 'IT_ORCH_AuthenticateUser', toolName: 'verify_account', active: true,
+  })
+  await call(superAdmin, mappingPath, { status: 'configured', tool: 'north_execute', jdeConnection })
+  await call(superAdmin, mappingPath, { status: 'configured', tool: 'north_execute' })
+  assert.deepEqual((await call(superAdmin, 'companies/' + north.id)).mapping.jdeConnection, jdeConnection)
   const forbidden = await call(superAdmin, 'users' + southScope, enrol(session('SouthOnly')))
   const allowed = { ...draft, permissions: { mode: 'restricted', roles: ['user'], users: [record.id] } }
   await assert.rejects(call(northAdmin, 'orchestrations' + northScope, { ...allowed, permissions: { ...allowed.permissions, users: [forbidden.id] } }), { status: 400 })
@@ -189,9 +201,14 @@ test('tenant APIs enforce membership, version configuration, and record sanitize
   await assert.rejects(call(undefined, '/api/configuration/' + south.id + '?user=' + record.id, undefined, headers), { status: 403 })
   const definitions = await call(undefined, service, undefined, headers)
   assert.equal(definitions.executionTool, 'north_execute')
+  assert.deepEqual(definitions.jdeConnection, { ...jdeConnection, verificationOrchestration: 'IT_ORCH_AuthenticateUser' })
   assert.deepEqual(definitions.orchestrations.map(item => item.id), [first.id])
   assert.equal(definitions.orchestrations[0].version, 3)
   assert.equal(definitions.orchestrations[0].agentInputSchema.properties.Filter.properties.AddressNumber, undefined)
+  await call(northAdmin, 'orchestrations/' + verification.id + '/archived' + northScope, { expected: verification.version })
+  const withoutVerification = await call(undefined, service, undefined, headers)
+  assert.equal(withoutVerification.jdeConnection, null)
+  assert.equal(withoutVerification.executionTool, null)
   const restoredLegacy = await call(northAdmin, rejectedBase + '/restored' + northScope, { expected: rejected.version, version: rejected.version })
   assert.deepEqual(restoredLegacy.config.permissions, { mode: 'restricted', roles: [], users: [] })
   await call(northAdmin, base + '/archived' + northScope, { expected: 3 })
@@ -210,7 +227,7 @@ test('tenant APIs enforce membership, version configuration, and record sanitize
   const audit = (await call(northAdmin, 'audit' + northScope + '&size=100')).items
   assert.ok(audit.some(item => item.action === 'orchestration.restored'))
   assert.ok(audit.every(item => item.company_id === north.id))
-  assert.doesNotMatch(JSON.stringify(audit), /north_execute|Confidential test instructions|Updated sample/)
+  assert.doesNotMatch(JSON.stringify(audit), /north_execute|Confidential test instructions|Updated sample|jde\.example\.test|verify\.example\.test/)
   await call(superAdmin, 'companies/' + north.id, { name: 'North Company', active: false })
   await assert.rejects(call(undefined, service, undefined, headers), { status: 403 })
   await assert.rejects(call(northAdmin, 'context'), { status: 403 })

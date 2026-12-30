@@ -4,6 +4,13 @@ import { fail, uuidPattern } from './config.mjs'
 const hash = value => createHash('sha256').update(value).digest()
 export const first = async (query, sql, args = []) => (await query(sql, args))[0]
 
+export const defaultVerificationOrchestration = 'IT_ORCH_AuthenticateUser'
+
+export function activeVerificationOrchestration(query, company, endpoint) {
+  return first(query, `SELECT id FROM orchestrations WHERE company_id = ? AND LOWER(endpoint) = LOWER(?)
+    AND active = 1 AND archived = 0 LIMIT 1`, [company, endpoint || defaultVerificationOrchestration])
+}
+
 export function accessPolicy(env = process.env) {
   const superAdmins = new Set((env.NEXUS_SUPER_ADMINS ?? '').split(',').map(item => item.trim().toLowerCase()).filter(Boolean))
   for (const identity of superAdmins) {

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
-import { activeCompanyAdmin, first, scope } from './access.mjs'
-import { boolean, bounded, choice, decoded, fail, inputParameterCount, json, object, own, readOrchestrationConfig, roles, slugPattern, string, uuidPattern } from './config.mjs'
+import { activeCompanyAdmin, activeVerificationOrchestration, first, scope } from './access.mjs'
+import { boolean, bounded, choice, decoded, endpointPattern, fail, inputParameterCount, json, object, own, readOrchestrationConfig, roles, slugPattern, string, uuidPattern } from './config.mjs'
 
 const connectorStatuses = ['not_configured', 'pending', 'configured']
 const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
@@ -28,9 +28,10 @@ export async function companyDetails(query, actor, id) {
   const info = await first(query, `SELECT c.*, t.tenant_id FROM companies c
     LEFT JOIN company_tenants t ON t.company_id = c.id WHERE c.id = ?`, [id])
   if (!info) notFound('Company not found.')
-  const mapping = actor.superAdmin ? await first(query, 'SELECT tool, status FROM connector_mappings WHERE company_id = ?', [id]) : undefined
+  const mapping = actor.superAdmin ? await first(query, 'SELECT tool, status, jde_connection FROM connector_mappings WHERE company_id = ?', [id]) : undefined
   const chatbotReady = !!(info.active && info.tenant_id && await activeCompanyAdmin(query, id, info.tenant_id))
-  return { ...info, settings: decoded(info.settings), mapping, chatbot_ready: chatbotReady }
+  return { ...info, settings: decoded(info.settings), chatbot_ready: chatbotReady,
+    mapping: mapping && { tool: mapping.tool, status: mapping.status, jdeConnection: decoded(mapping.jde_connection) } }
 }
 
 async function registerTenant(query, company, tenant) {
@@ -100,18 +101,46 @@ export function updateCompany(db, actor, company, body) {
   })
 }
 
+function jdeBaseUrl(value, label) {
+  const raw = string(value, label, 2048, false)
+  if (!raw) return ''
+  const url = URL.parse(raw)
+  if (!/^https?:\/\//i.test(raw) || !url?.hostname || url.username || url.password || raw.includes('?') || raw.includes('#')) {
+    fail(`${label} must be an HTTP or HTTPS URL without credentials, a query, or a fragment.`)
+  }
+  return url.href.replace(/\/+$/, '')
+}
+
+function companyJdeConnection(value) {
+  object(value, 'JDE connection')
+  const baseUrl = jdeBaseUrl(value.baseUrl, 'JDE base URL')
+  const verificationBaseUrl = jdeBaseUrl(value.verificationBaseUrl, 'JDE verification base URL')
+  const verificationOrchestration = string(value.verificationOrchestration, 'JDE verification orchestration', 160, false)
+  if (verificationOrchestration && !endpointPattern.test(verificationOrchestration)) fail('Enter a valid JDE verification orchestration name.')
+  return baseUrl || verificationBaseUrl || verificationOrchestration
+    ? { baseUrl, verificationBaseUrl, verificationOrchestration }
+    : null
+}
+
 export function saveMapping(db, actor, company, body) {
   platformOnly(actor)
   const status = choice(body.status, connectorStatuses, 'mapping status')
   const tool = string(body.tool, 'connector tool identifier', 160, status === 'configured', body.tool ? /^[\w.-]+$/ : undefined)
   return tenantWrite(db, actor, company, async query => {
-    const previous = await first(query, 'SELECT tool, status FROM connector_mappings WHERE company_id = ?', [company])
-    if (previous) await query('UPDATE connector_mappings SET tool = ?, status = ?, updated_at = CURRENT_TIMESTAMP(3) WHERE company_id = ?', [tool || null, status, company])
-    else await query('INSERT INTO connector_mappings (company_id, tool, status) VALUES (?, ?, ?)', [company, tool || null, status])
+    const previous = await first(query, 'SELECT tool, status, jde_connection FROM connector_mappings WHERE company_id = ?', [company])
+    const previousConnection = decoded(previous?.jde_connection) ?? null
+    const jdeConnection = own(body, 'jdeConnection') ? companyJdeConnection(body.jdeConnection) : previousConnection
+    if (status === 'configured' && jdeConnection && !await activeVerificationOrchestration(query, company, jdeConnection.verificationOrchestration)) {
+      fail('Register and enable the verification orchestration for this company before marking the JDE connection configured.')
+    }
+    const storedConnection = jdeConnection ? json(jdeConnection) : null
+    if (previous) await query('UPDATE connector_mappings SET tool = ?, status = ?, jde_connection = ?, updated_at = CURRENT_TIMESTAMP(3) WHERE company_id = ?', [tool || null, status, storedConnection, company])
+    else await query('INSERT INTO connector_mappings (company_id, tool, status, jde_connection) VALUES (?, ?, ?, ?)', [company, tool || null, status, storedConnection])
     const identifierChanged = tool !== (previous?.tool ?? '')
-    if (!previous || identifierChanged || status !== previous.status) await audit(query, actor, company, 'company.mapping_updated',
-      'company', company, 'Updated execution connector mapping.', { previousStatus: previous?.status ?? null, status, identifierChanged })
-    return { tool, status }
+    const connectionChanged = !isDeepStrictEqual(previousConnection, jdeConnection)
+    if (!previous || identifierChanged || connectionChanged || status !== previous.status) await audit(query, actor, company, 'company.mapping_updated',
+      'company', company, 'Updated execution connector mapping.', { previousStatus: previous?.status ?? null, status, identifierChanged, connectionChanged })
+    return { tool, status, jdeConnection }
   })
 }
 

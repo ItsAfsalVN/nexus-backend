@@ -1,4 +1,4 @@
-import { accessPolicy, activeCompanyAdmin, adminCompanies, first, scope } from './access.mjs'
+import { accessPolicy, activeCompanyAdmin, activeVerificationOrchestration, adminCompanies, defaultVerificationOrchestration, first, scope } from './access.mjs'
 import {
   companyDetails, createCompany, membership, notFound, orchestrationDetails, orchestrationVersion, platformOnly,
   platformSettings, saveMapping, saveMembership, saveOrchestration, setAccountStatus, updateCompany, uuid,
@@ -22,13 +22,20 @@ async function serviceConfiguration(db, company, user, cache) {
     const member = await first(query, `SELECT m.user_id, m.role, u.tenant_id FROM memberships m JOIN users u ON u.id = m.user_id
       WHERE m.company_id = ? AND m.user_id = ? AND m.active = 1 AND u.active = 1 FOR UPDATE`, [company, user])
     if (!member || member.tenant_id !== registration.tenant_id) fail('User has no active membership in this company.', 403)
-    const mapping = await first(query, "SELECT tool FROM connector_mappings WHERE company_id = ? AND status = 'configured'", [company])
+    const mapping = await first(query, "SELECT tool, jde_connection FROM connector_mappings WHERE company_id = ? AND status = 'configured'", [company])
+    const connection = decoded(mapping?.jde_connection)
+    const executionReady = !connection || !!await activeVerificationOrchestration(query, company, connection.verificationOrchestration)
     const rows = await query(`SELECT o.id, o.version, v.config FROM orchestrations o JOIN orchestration_versions v
       ON v.company_id = o.company_id AND v.orchestration_id = o.id AND v.version = o.version
       WHERE o.company_id = ? AND o.active = 1 AND o.archived = 0 ORDER BY o.tool_name`, [company])
     return {
       company: { id: tenant.id, slug: tenant.slug, name: tenant.name, instructions: tenant.instructions, settings: decoded(tenant.settings) },
-      executionTool: mapping?.tool ?? null,
+      executionTool: executionReady ? mapping?.tool ?? null : null,
+      jdeConnection: connection && executionReady ? {
+        baseUrl: connection.baseUrl || null,
+        verificationBaseUrl: connection.verificationBaseUrl || connection.baseUrl || null,
+        verificationOrchestration: connection.verificationOrchestration || defaultVerificationOrchestration,
+      } : null,
       orchestrations: rows.flatMap(row => {
         const config = readOrchestrationConfig(row.config)
         if (!permitted(config.permissions, member)) return []
