@@ -1,0 +1,274 @@
+import assert from 'node:assert/strict'
+import { randomBytes, randomUUID } from 'node:crypto'
+import { readFile } from 'node:fs/promises'
+import { DatabaseSync } from 'node:sqlite'
+import test from 'node:test'
+import { requireWorkspaceAccess } from '../src/admin/access.mjs'
+import { administration } from '../src/admin/api.mjs'
+import { configuration, importOperations, preview, schema, validateInWorker } from '../src/admin/config.mjs'
+import { recordExecution } from '../src/admin/execution-log.mjs'
+import { microsoft } from '../src/microsoft.mjs'
+
+const tenantId = randomUUID()
+function session(name) {
+  return { microsoftIdentity: { tenantId, objectId: randomUUID() }, profile: { name, email: name + '@example.test' } }
+}
+function enrol(identity, role = 'user') {
+  return { ...identity.microsoftIdentity, displayName: identity.profile.name, email: identity.profile.email, role }
+}
+const draft = {
+  displayName: 'Sales orders', toolName: 'get_sales_orders', endpoint: 'IT_ORCH_GetSalesOrders',
+  operation: 'read_only', active: true,
+  inputSchema: {
+    type: 'object', properties: {
+      OrderType: { type: 'string', default: 'S1' },
+      Filter: {
+        type: 'object', properties: { AddressNumber: { type: 'integer' }, Limit: { type: 'integer', minimum: 1, maximum: 10 } },
+        required: ['AddressNumber'],
+      },
+    },
+  },
+  outputSchema: { type: 'object', properties: { 'Order Number': { type: ['integer', 'null'] } }, required: ['Order Number'] },
+  sources: { '/Filter/AddressNumber': { kind: 'identity', path: '/AddressNumber' }, '/Filter/Limit': { kind: 'fixed', value: 4 } },
+}
+
+async function fixture(t) {
+  const sqlite = new DatabaseSync(':memory:')
+  t.after(() => sqlite.close())
+  // Run the same tables and constraints with the engine-specific syntax translated for this test.
+  for (const migration of ['001_admin.sql', '002_company_tenants.sql']) {
+    const sql = await readFile(new URL('../migrations/' + migration, import.meta.url), 'utf8')
+    sqlite.exec(sql.replace(/^\s*KEY \w+ \([^\n]+\),\r?\n/gm, '').replaceAll('CURRENT_TIMESTAMP(3)', 'CURRENT_TIMESTAMP'))
+  }
+  const query = async (statement, args = []) => {
+    const prepared = sqlite.prepare(statement.replaceAll(' FOR UPDATE', '').replaceAll('CURRENT_TIMESTAMP(3)', 'CURRENT_TIMESTAMP'))
+    const bound = args.map(value => typeof value === 'boolean' ? Number(value) : value instanceof Date ? value.toISOString() : value)
+    return /^SELECT/i.test(statement) ? prepared.all(...bound) : prepared.run(...bound)
+  }
+  return {
+    query,
+    async transaction(work) {
+      sqlite.exec('BEGIN')
+      try { const result = await work(query); sqlite.exec('COMMIT'); return result }
+      catch (error) { sqlite.exec('ROLLBACK'); throw error }
+    },
+  }
+}
+
+test('JSON Schema and preview preserve nested structure and exclude trusted mappings', async () => {
+  const config = configuration(draft)
+  assert.deepEqual(preview(config).tool.inputSchema.properties.Filter, { type: 'object', properties: {}, required: [], additionalProperties: false })
+  assert.deepEqual(preview(config).example.body, { OrderType: 'S1', Filter: { Limit: 4 } })
+  assert.ok(config.inputSchema.properties.Filter.properties.AddressNumber)
+  assert.throws(() => configuration({ ...draft, endpoint: 'https://example.test/ORCH' }), /JDE orchestration name/)
+  assert.throws(() => configuration({ ...draft, operation: 'data_modification' }), /confirmation/)
+  assert.throws(() => configuration({ ...draft, sources: { '/Filter/Limit': { kind: 'fixed', value: 15 } } }), /does not match/)
+  assert.throws(() => schema({ type: 'object', $ref: 'https://example.test/schema' }, 'External reference'), /invalid/)
+  assert.equal((await validateInWorker('sample', { schema: config.outputSchema, sample: { 'Order Number': null } })).valid, true)
+  assert.equal((await validateInWorker('sample', { schema: config.outputSchema, sample: { 'Order Number': 'abc' } })).valid, false)
+})
+
+test('admin-only Microsoft sign-in does not require a Copilot Studio scope', () => {
+  const identity = microsoft({ tenantId, clientId: randomUUID(), clientSecret: 'test-secret', origin: 'http://localhost:3000' })
+  const request = identity.signInUrl({ getAuthCodeUrl: options => options }, { state: 'state', challenge: 'challenge', nonce: 'nonce' })
+  assert.deepEqual(request.scopes, ['https://graph.microsoft.com/User.Read'])
+  assert.equal(request.extraScopesToConsent, undefined)
+})
+
+test('imports Swagger JSON and OpenAPI YAML with local references and multiple operations', () => {
+  const swagger = {
+    swagger: '2.0', host: 'private.example.test', securityDefinitions: { secret: { type: 'apiKey', name: 'x-secret' } },
+    definitions: { Input: { type: 'object', properties: { OrderType: { type: 'string', enum: ['S1'], default: 'S1' } }, required: ['OrderType'] } },
+    paths: { '/jderest/orchestrator/IT_GetOrders': { post: {
+      operationId: 'order_list', parameters: [{ in: 'body', schema: { $ref: '#/definitions/Input' } }],
+      responses: { 200: { schema: { type: 'array', items: { type: 'integer' } } } },
+    } } },
+  }
+  const [row] = importOperations(JSON.stringify(swagger))
+  assert.equal(row.config.endpoint, 'IT_GetOrders')
+  assert.equal(row.config.httpMethod, 'POST')
+  assert.equal(row.config.inputSchema.properties.OrderType.default, 'S1')
+  assert.equal(row.config.outputSchema.items.type, 'integer')
+  assert.doesNotMatch(JSON.stringify(row), /private\.example|x-secret/)
+  const yaml = `
+openapi: 3.0.3
+paths:
+  /jderest/orchestrator/IT_Read:
+    get:
+      summary: Read orders
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  Order Number: {type: string, nullable: true}
+  /jderest/orchestrator/IT_Report:
+    post:
+      requestBody:
+        content:
+          application/json:
+            schema: {$ref: 'https://example.test/schema'}
+      responses: {}
+`
+  const results = importOperations(yaml)
+  assert.equal(results.length, 2)
+  assert.deepEqual(results[0].config.outputSchema.properties['Order Number'].type, ['string', 'null'])
+  assert.match(results[1].error, /local/)
+})
+
+test('tenant APIs enforce membership, version configuration, and record sanitized audit and execution metadata', async t => {
+  const db = await fixture(t)
+  const superAdmin = session('Platform')
+  const northAdmin = session('North')
+  const member = session('Member')
+  const env = { NEXUS_SUPER_ADMINS: tenantId + ':' + superAdmin.microsoftIdentity.objectId }
+  let handle
+  const reset = () => { handle = administration(db, { env, readBody: req => req.body, send: (_res, _status, data) => data }) }
+  const call = (identity, endpoint, body, headers = {}) => handle({ headers, method: body ? 'POST' : 'GET', body }, {},
+    new URL(endpoint.startsWith('/') ? endpoint : '/api/admin/' + endpoint, 'http://localhost'), identity)
+  reset()
+  await assert.rejects(call(undefined, 'context'), { status: 401 })
+  assert.equal((await call(superAdmin, 'context')).actor.role, 'super_admin')
+  assert.equal((await call(superAdmin, 'users?role=super_admin')).total, 1)
+  const north = await call(superAdmin, 'companies', {
+    name: 'North Company', slug: 'north', instructions: 'Confidential test instructions',
+    tenantId, administrator: enrol(northAdmin),
+  })
+  const south = await call(superAdmin, 'companies', { name: 'South Company', slug: 'south' })
+  const northScope = '?company=' + north.id
+  const southScope = '?company=' + south.id
+  await assert.rejects(call(northAdmin, 'companies/' + north.id + '/classifications', { code: 'buyer', label: 'Buyer' }), { status: 404 })
+  const record = await call(northAdmin, 'users' + northScope, enrol(member))
+  const other = await call(superAdmin, 'users' + southScope, { ...enrol(member), displayName: 'South contact', email: 'south@example.test' })
+  assert.equal(other.id, record.id)
+  assert.equal((await call(northAdmin, 'users' + northScope)).items.find(item => item.id === record.id).display_name, 'Member')
+  await assert.rejects(call(member, 'overview' + northScope), { status: 403 })
+  await assert.rejects(call(northAdmin, 'orchestrations' + southScope), { status: 403 })
+  await assert.rejects(call(northAdmin, 'companies/' + north.id, { name: 'Escalation', active: false }), { status: 403 })
+  await assert.rejects(call(northAdmin, 'companies/' + north.id + '/mapping', { status: 'configured', tool: 'north_execute' }), { status: 403 })
+  await assert.rejects(call(northAdmin, 'users' + northScope, enrol(session('Escalation'), 'company_admin')), { status: 403 })
+  await call(superAdmin, 'companies/' + north.id + '/mapping', { status: 'configured', tool: 'north_execute' })
+  assert.equal((await call(northAdmin, 'companies/' + north.id)).mapping, undefined)
+  const forbidden = await call(superAdmin, 'users' + southScope, enrol(session('SouthOnly')))
+  const allowed = { ...draft, permissions: { mode: 'restricted', roles: ['user'], users: [record.id] } }
+  await assert.rejects(call(northAdmin, 'orchestrations' + northScope, { ...allowed, permissions: { ...allowed.permissions, users: [forbidden.id] } }), { status: 400 })
+  const first = await call(northAdmin, 'orchestrations' + northScope, allowed)
+  const base = 'orchestrations/' + first.id
+  await assert.rejects(call(superAdmin, base + southScope), { status: 404 })
+  const second = await call(northAdmin, base + northScope, { ...first.config, description: 'Updated sample', expected: first.version })
+  assert.equal(second.version, 2)
+  await assert.rejects(call(northAdmin, base + '/archived' + northScope, { expected: 1 }), { status: 409 })
+  const restored = await call(northAdmin, base + '/restored' + northScope, { expected: 2, version: 1 })
+  assert.equal(restored.version, 3)
+  assert.equal((await call(northAdmin, base + '/versions/2' + northScope)).config.description, 'Updated sample')
+  assert.equal((await call(northAdmin, base + '/versions' + northScope)).total, 3)
+  const rejected = await call(northAdmin, 'orchestrations' + northScope, { ...draft, toolName: 'restricted_default' })
+  const rejectedBase = 'orchestrations/' + rejected.id
+  const legacy = { ...rejected.config, permissions: { ...allowed.permissions, classifications: ['buyer'] } }
+  await db.query('UPDATE orchestration_versions SET config = ? WHERE company_id = ? AND orchestration_id = ? AND version = ?',
+    [JSON.stringify(legacy), north.id, rejected.id, rejected.version])
+  assert.deepEqual((await call(northAdmin, rejectedBase + northScope)).config.permissions, { mode: 'restricted', roles: [], users: [] })
+  const duplicate = await call(northAdmin, base + '/duplicate' + northScope, { displayName: 'Copy', toolName: 'order_copy' })
+  assert.equal(duplicate.active, 0)
+  assert.equal((await call(northAdmin, 'users/' + record.id + '/permissions' + northScope)).items.find(item => item.id === first.id).available, true)
+  const token = randomBytes(32).toString('base64url')
+  env.NEXUS_CONFIGURATION_TOKENS = JSON.stringify({ [north.id]: token })
+  reset()
+  const service = '/api/configuration/' + north.id + '?user=' + record.id
+  const headers = { authorization: 'Bearer ' + token }
+  await assert.rejects(call(superAdmin, service), { status: 401 })
+  await assert.rejects(call(undefined, '/api/configuration/' + south.id + '?user=' + record.id, undefined, headers), { status: 403 })
+  const definitions = await call(undefined, service, undefined, headers)
+  assert.equal(definitions.executionTool, 'north_execute')
+  assert.deepEqual(definitions.orchestrations.map(item => item.id), [first.id])
+  assert.equal(definitions.orchestrations[0].version, 3)
+  assert.equal(definitions.orchestrations[0].agentInputSchema.properties.Filter.properties.AddressNumber, undefined)
+  const restoredLegacy = await call(northAdmin, rejectedBase + '/restored' + northScope, { expected: rejected.version, version: rejected.version })
+  assert.deepEqual(restoredLegacy.config.permissions, { mode: 'restricted', roles: [], users: [] })
+  await call(northAdmin, base + '/archived' + northScope, { expected: 3 })
+  assert.deepEqual((await call(undefined, service, undefined, headers)).orchestrations, [])
+  assert.equal((await call(northAdmin, 'orchestrations' + northScope + '&status=archived')).items[0].id, first.id)
+  assert.equal((await call(northAdmin, 'overview' + northScope)).executions.rate, null)
+  const saved = await recordExecution(db, { companyId: north.id, orchestrationId: rejected.id, userId: record.id, version: 1, status: 'failed',
+    startedAt: '2026-08-01T12:00:00Z', completedAt: '2026-08-01T12:00:01Z', request: { parameterCount: 2, authorization: 'sensitive' },
+    response: { responseBytes: 30, payload: 'sensitive' }, errorCode: 'potentially sensitive text',
+  })
+  const execution = await call(northAdmin, 'executions/' + saved.id + northScope)
+  assert.deepEqual(execution.request_details, { parameterCount: 2 })
+  assert.deepEqual(execution.response_details, { responseBytes: 30 })
+  assert.deepEqual(execution.error_details, { code: 'other' })
+  assert.equal((await call(northAdmin, 'executions' + northScope + '&from=2026-08-01&to=2026-08-01&status=failed')).total, 1)
+  const audit = (await call(northAdmin, 'audit' + northScope + '&size=100')).items
+  assert.ok(audit.some(item => item.action === 'orchestration.restored'))
+  assert.ok(audit.every(item => item.company_id === north.id))
+  assert.doesNotMatch(JSON.stringify(audit), /north_execute|Confidential test instructions|Updated sample/)
+  await call(superAdmin, 'companies/' + north.id, { name: 'North Company', active: false })
+  await assert.rejects(call(undefined, service, undefined, headers), { status: 403 })
+  await assert.rejects(call(northAdmin, 'context'), { status: 403 })
+  await assert.rejects(requireWorkspaceAccess(db, northAdmin), { status: 403 })
+  await assert.rejects(requireWorkspaceAccess(db, member), { status: 403 })
+  await assert.rejects(requireWorkspaceAccess(db, session('Legacy')), { status: 403 })
+  await call(superAdmin, 'accounts/' + record.id, { active: false })
+  await assert.rejects(requireWorkspaceAccess(db, member), { status: 403 })
+})
+
+test('company registration gates chatbot enrollment and scopes restricted orchestrations to selected users', async t => {
+  const db = await fixture(t)
+  const platform = session('Platform')
+  const administrator = session('CompanyAdmin')
+  const allowed = session('Allowed')
+  const colleague = session('Colleague')
+  const guest = session('Guest')
+  const outsider = session('Outsider')
+  outsider.microsoftIdentity.tenantId = randomUUID()
+  for (const identity of [allowed, colleague, outsider]) identity.microsoftIdentity.userType = 'Member'
+  guest.microsoftIdentity.userType = 'Guest'
+  const env = { NEXUS_SUPER_ADMINS: tenantId + ':' + platform.microsoftIdentity.objectId }
+  const router = () => administration(db, { env, readBody: req => req.body, send: (_res, _status, data) => data })
+  let handle = router()
+  const call = (identity, endpoint, body, headers = {}) => handle({ headers, method: body ? 'POST' : 'GET', body }, {},
+    new URL(endpoint.startsWith('/') ? endpoint : '/api/admin/' + endpoint, 'http://localhost'), identity)
+
+  await assert.rejects(requireWorkspaceAccess(db, allowed), { status: 403 })
+  const registration = { name: 'Company', slug: 'company', tenantId }
+  await assert.rejects(call(platform, 'companies', registration), { status: 400 })
+  await assert.rejects(call(platform, 'companies', { ...registration, administrator: { ...enrol(administrator), objectId: 'invalid' } }), { status: 400 })
+  const company = await call(platform, 'companies', { ...registration, administrator: enrol(administrator) })
+  assert.equal(company.chatbot_ready, true)
+  await assert.rejects(call(platform, 'companies', { ...registration, slug: 'duplicate', administrator: enrol(administrator) }), { status: 409 })
+  await assert.rejects(call(platform, 'companies/' + company.id, { name: 'Company', tenantId: outsider.microsoftIdentity.tenantId }), { status: 409 })
+  await assert.rejects(requireWorkspaceAccess(db, outsider), { status: 403 })
+  await assert.rejects(requireWorkspaceAccess(db, guest), { status: 403 })
+  await requireWorkspaceAccess(db, allowed)
+  await requireWorkspaceAccess(db, allowed)
+  await requireWorkspaceAccess(db, colleague)
+  const scope = '?company=' + company.id
+  await assert.rejects(call(administrator, 'users' + scope, enrol(outsider)), { status: 403 })
+  await call(administrator, 'users' + scope, enrol(guest))
+  await requireWorkspaceAccess(db, guest)
+  const directory = await call(administrator, 'users' + scope)
+  const allowedRecord = directory.items.find(item => item.object_id === allowed.microsoftIdentity.objectId)
+  const colleagueRecord = directory.items.find(item => item.object_id === colleague.microsoftIdentity.objectId)
+  const adminRecord = directory.items.find(item => item.object_id === administrator.microsoftIdentity.objectId)
+  assert.equal(allowedRecord.role, 'user')
+  assert.equal(adminRecord.role, 'company_admin')
+  await assert.rejects(call(allowed, 'context'), { status: 403 })
+
+  const tool = await call(administrator, 'orchestrations' + scope, {
+    ...draft, permissions: { mode: 'restricted', roles: [], users: [allowedRecord.id] },
+  })
+  const token = randomBytes(32).toString('base64url')
+  env.NEXUS_CONFIGURATION_TOKENS = JSON.stringify({ [company.id]: token })
+  handle = router()
+  const service = '/api/configuration/' + company.id + '?user='
+  const headers = { authorization: 'Bearer ' + token }
+  assert.deepEqual((await call(undefined, service + allowedRecord.id, undefined, headers)).orchestrations.map(item => item.id), [tool.id])
+  assert.deepEqual((await call(undefined, service + colleagueRecord.id, undefined, headers)).orchestrations, [])
+  await call(administrator, 'users/' + allowedRecord.id + scope, { role: 'user', active: false })
+  await assert.rejects(requireWorkspaceAccess(db, allowed), { status: 403 })
+  await call(platform, 'users/' + adminRecord.id + scope, { role: 'company_admin', active: false })
+  await assert.rejects(requireWorkspaceAccess(db, colleague), { status: 403 })
+  await assert.rejects(call(undefined, service + colleagueRecord.id, undefined, headers), { status: 403 })
+})

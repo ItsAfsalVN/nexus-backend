@@ -1,0 +1,27 @@
+{
+  "name": "nexus-backend",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "dev": "nodemon --watch server.mjs --watch src --watch migrations --watch .env --ext mjs,sql,env server.mjs --dev",
+    "start": "node server.mjs",
+    "migrate": "node src/admin/migrate.mjs",
+    "test": "node --test",
+    "check": "node --check server.mjs && node --check src/microsoft.mjs && node --check src/jde.mjs && node --check src/admin/api.mjs && node --check src/admin/config.mjs && node --check src/admin/db.mjs && node --check src/admin/migrate.mjs"
+  },
+  "dependencies": {
+    "@azure/msal-node": "7.2.5",
+    "@microsoft/agents-copilotstudio-client": "1.10.2",
+    "ajv": "8.21.0",
+    "ajv-formats": "2.1.1",
+    "mysql2": "3.27.0",
+    "yaml": "2.9.1"
+  },
+  "devDependencies": {
+    "nodemon": "^3.1.14"
+  }
+}

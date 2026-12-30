@@ -1,0 +1,246 @@
+import { randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
+import { activeCompanyAdmin, first, scope } from './access.mjs'
+import { boolean, bounded, choice, decoded, fail, inputParameterCount, json, object, own, readOrchestrationConfig, roles, slugPattern, string, uuidPattern } from './config.mjs'
+
+const connectorStatuses = ['not_configured', 'pending', 'configured']
+const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+const logoPattern = /^data:image\/(?:png|jpeg|webp);base64,[a-z0-9+/]+={0,2}$/i
+export const uuid = (value, name = 'ID') => string(value, name, 36, true, uuidPattern).toLowerCase()
+export const platformOnly = actor => { if (!actor.superAdmin) fail('Platform administrator access is required.', 403) }
+export const notFound = message => fail(message, 404)
+
+async function audit(query, actor, company, action, entityType, entityId, summary, changes = {}) {
+  await query(`INSERT INTO audit_logs (id, company_id, actor_id, action, entity_type, entity_id, summary, changes)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, [randomUUID(), company, actor.id, action, entityType, entityId, summary, json(changes)])
+}
+
+function tenantWrite(db, actor, company, work) {
+  return db.transaction(async query => {
+    if (!(await first(query, 'SELECT id FROM companies WHERE id = ? FOR UPDATE', [company]))) notFound('Company not found.')
+    if (!(await first(query, 'SELECT id FROM users WHERE id = ? AND active = 1 FOR UPDATE', [actor.id]))) fail('Your account is inactive.', 403)
+    await scope(query, actor, company, true)
+    return work(query)
+  })
+}
+
+export async function companyDetails(query, actor, id) {
+  const info = await first(query, `SELECT c.*, t.tenant_id FROM companies c
+    LEFT JOIN company_tenants t ON t.company_id = c.id WHERE c.id = ?`, [id])
+  if (!info) notFound('Company not found.')
+  const mapping = actor.superAdmin ? await first(query, 'SELECT tool, status FROM connector_mappings WHERE company_id = ?', [id]) : undefined
+  const chatbotReady = !!(info.active && info.tenant_id && await activeCompanyAdmin(query, id, info.tenant_id))
+  return { ...info, settings: decoded(info.settings), mapping, chatbot_ready: chatbotReady }
+}
+
+async function registerTenant(query, company, tenant) {
+  if (await first(query, 'SELECT company_id FROM company_tenants WHERE tenant_id = ?', [tenant])) {
+    fail('This Entra tenant is already registered to a company.', 409)
+  }
+  await query('INSERT INTO company_tenants (company_id, tenant_id) VALUES (?, ?)', [company, tenant])
+}
+
+function companyFields(body, previous = {}) {
+  return {
+    name: string(body.name, 'company name', 160),
+    description: string(body.description, 'company description', 8000, false),
+    logo: string(body.logo, 'logo image', 270_000, false, body.logo ? logoPattern : undefined),
+    instructions: string(body.instructions, 'company business instructions', 16000, false),
+    settings: own(body, 'settings') ? bounded(object(body.settings, 'Company preferences'), 'Company preferences') : previous.settings ?? {},
+  }
+}
+
+export function createCompany(db, actor, body, policy) {
+  platformOnly(actor)
+  const info = companyFields(body)
+  const id = randomUUID()
+  const slug = string(body.slug, 'company slug', 100, true, slugPattern)
+  const active = boolean(body.active ?? true, 'Company status')
+  const tenant = own(body, 'tenantId') ? uuid(body.tenantId, 'Entra tenant ID') : undefined
+  const administrator = own(body, 'administrator') ? object(body.administrator, 'Company administrator') : undefined
+  if (tenant && !administrator) fail('Appoint a company administrator when registering an Entra tenant.')
+  if (administrator && !tenant) fail('Enter the company Entra tenant ID.')
+  return db.transaction(async query => {
+    await query('INSERT INTO companies (id, slug, name, description, logo, instructions, active, settings) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      [id, slug, info.name, info.description, info.logo, info.instructions, active, json(info.settings)])
+    await audit(query, actor, id, 'company.created', 'company', id, 'Created a company.', { active })
+    if (tenant && administrator) {
+      await registerTenant(query, id, tenant)
+      await writeMembership(query, actor, id, { ...administrator, tenantId: tenant, role: 'company_admin', active: true }, policy)
+    }
+    return companyDetails(query, actor, id)
+  })
+}
+
+export function updateCompany(db, actor, company, body) {
+  return tenantWrite(db, actor, company, async query => {
+    if (!actor.superAdmin && (own(body, 'slug') || own(body, 'active') || own(body, 'mapping') || own(body, 'tenantId'))) fail('Platform administrator access is required for those fields.', 403)
+    const previous = await companyDetails(query, actor, company)
+    const info = companyFields(body, previous)
+    const slug = own(body, 'slug') ? string(body.slug, 'company slug', 100, true, slugPattern) : previous.slug
+    const active = own(body, 'active') ? boolean(body.active, 'Company status') : !!previous.active
+    if (own(body, 'tenantId')) {
+      const tenant = uuid(body.tenantId, 'Entra tenant ID')
+      if (previous.tenant_id && previous.tenant_id !== tenant) fail('This company already has a registered Entra tenant.', 409)
+      if (!previous.tenant_id) {
+        await registerTenant(query, company, tenant)
+        await audit(query, actor, company, 'company.tenant_registered', 'company', company, 'Registered the company Entra tenant.')
+      }
+    }
+    const fields = Object.keys(info).filter(key => !isDeepStrictEqual(info[key], previous[key]))
+    if (slug !== previous.slug) fields.push('slug')
+    if (fields.length || active !== !!previous.active) {
+      await query(`UPDATE companies SET slug = ?, name = ?, description = ?, logo = ?, instructions = ?, active = ?, settings = ?,
+        updated_at = CURRENT_TIMESTAMP(3) WHERE id = ?`, [slug, info.name, info.description, info.logo, info.instructions, active, json(info.settings), company])
+      if (fields.length) await audit(query, actor, company, 'company.updated', 'company', company, 'Updated company settings.', { fields })
+      if (active !== !!previous.active) await audit(query, actor, company, active ? 'company.activated' : 'company.deactivated', 'company', company,
+        active ? 'Activated a company.' : 'Deactivated a company.', { previous: !!previous.active, current: active })
+    }
+    return companyDetails(query, actor, company)
+  })
+}
+
+export function saveMapping(db, actor, company, body) {
+  platformOnly(actor)
+  const status = choice(body.status, connectorStatuses, 'mapping status')
+  const tool = string(body.tool, 'connector tool identifier', 160, status === 'configured', body.tool ? /^[\w.-]+$/ : undefined)
+  return tenantWrite(db, actor, company, async query => {
+    const previous = await first(query, 'SELECT tool, status FROM connector_mappings WHERE company_id = ?', [company])
+    if (previous) await query('UPDATE connector_mappings SET tool = ?, status = ?, updated_at = CURRENT_TIMESTAMP(3) WHERE company_id = ?', [tool || null, status, company])
+    else await query('INSERT INTO connector_mappings (company_id, tool, status) VALUES (?, ?, ?)', [company, tool || null, status])
+    const identifierChanged = tool !== (previous?.tool ?? '')
+    if (!previous || identifierChanged || status !== previous.status) await audit(query, actor, company, 'company.mapping_updated',
+      'company', company, 'Updated execution connector mapping.', { previousStatus: previous?.status ?? null, status, identifierChanged })
+    return { tool, status }
+  })
+}
+
+export async function membership(query, company, user, policy) {
+  const row = await first(query, `SELECT u.id, m.email, m.display_name, u.tenant_id, u.object_id, u.active AS account_active,
+    m.company_id, m.role, m.active, m.updated_at FROM memberships m JOIN users u ON u.id = m.user_id
+    WHERE m.company_id = ? AND m.user_id = ?`, [company, user])
+  if (!row) notFound('Membership not found.')
+  return { ...row, platform_admin: policy.platformRole(row) }
+}
+
+export function saveMembership(db, actor, company, body, policy, userId) {
+  return tenantWrite(db, actor, company, query => writeMembership(query, actor, company, body, policy, userId))
+}
+
+async function writeMembership(query, actor, company, body, policy, userId) {
+  const role = choice(body.role, roles, 'application role')
+  if (!actor.superAdmin && role !== 'user') fail('Only a platform administrator can appoint company administrators.', 403)
+  const active = boolean(body.active ?? true, 'Membership status')
+  const email = userId ? undefined : string(body.email, 'email', 254, true, emailPattern)
+  const name = userId ? undefined : string(body.displayName, 'display name', 160)
+  let user
+  if (userId) {
+    user = await first(query, `SELECT u.* FROM users u JOIN memberships m ON m.user_id = u.id WHERE m.company_id = ? AND u.id = ?`, [company, userId])
+    if (!user) notFound('Membership not found.')
+  } else {
+    const keys = [uuid(body.tenantId, 'Entra tenant ID'), uuid(body.objectId, 'Entra object ID')]
+    user = await first(query, 'SELECT * FROM users WHERE tenant_id = ? AND object_id = ?', keys)
+    if (!user) {
+      user = { id: randomUUID(), tenant_id: keys[0], object_id: keys[1] }
+      await query('INSERT INTO users (id, tenant_id, object_id, email, display_name, active) VALUES (?, ?, ?, ?, ?, 1)',
+        [user.id, ...keys, email, name])
+    }
+  }
+  const tenant = await first(query, 'SELECT tenant_id FROM company_tenants WHERE company_id = ?', [company])
+  if (tenant && user.tenant_id !== tenant.tenant_id && (!userId || active)) fail('Use an account in the company’s registered Entra tenant.', 403)
+  if (!actor.superAdmin && policy.platformRole(user)) fail('Only a platform administrator can modify this membership.', 403)
+  const previous = await first(query, 'SELECT role, active FROM memberships WHERE company_id = ? AND user_id = ?', [company, user.id])
+  if (previous && !userId) fail('This company already has a membership for that account.', 409)
+  if (!actor.superAdmin && previous?.role === 'company_admin') fail('Only a platform administrator can modify a company administrator.', 403)
+  if (previous) await query('UPDATE memberships SET role = ?, active = ?, updated_at = CURRENT_TIMESTAMP(3) WHERE company_id = ? AND user_id = ?', [role, active, company, user.id])
+  else await query('INSERT INTO memberships (company_id, user_id, role, active, email, display_name, jde_identity) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    [company, user.id, role, active, email, name, '{}'])
+  if (!previous || role !== previous.role || active !== !!previous.active) {
+    await audit(query, actor, company, previous ? 'membership.updated' : 'membership.created', 'user', user.id, 'Saved a company membership.', {
+      previousRole: previous?.role ?? null, role, previousActive: previous ? !!previous.active : null, active,
+    })
+  }
+  return membership(query, company, user.id, policy)
+}
+
+export function setAccountStatus(db, actor, id, body, policy) {
+  platformOnly(actor)
+  const active = boolean(body.active, 'Account status')
+  return db.transaction(async query => {
+    const user = await first(query, 'SELECT * FROM users WHERE id = ? FOR UPDATE', [id])
+    if (!user) notFound('User not found.')
+    if (!active && policy.platformRole(user)) fail('Remove the account from the platform administrator configuration first.', 409)
+    if (active !== !!user.active) {
+      await query('UPDATE users SET active = ?, updated_at = CURRENT_TIMESTAMP(3) WHERE id = ?', [active, id])
+      await audit(query, actor, null, 'user.account_status_updated', 'user', id, 'Updated platform account status.', { previous: !!user.active, current: active })
+    }
+    return { id, active }
+  })
+}
+
+async function knownPermissions(query, company, config) {
+  const { users } = config.permissions
+  if (!users.length) return
+  const values = await query('SELECT user_id FROM memberships WHERE company_id = ? AND user_id IN (' + users.map(() => '?').join(',') + ')', [company, ...users])
+  if (values.length !== users.length) fail('Select user IDs belonging to this company.')
+}
+
+export async function orchestrationDetails(query, company, id) {
+  const row = await first(query, `SELECT o.*, v.config FROM orchestrations o JOIN orchestration_versions v ON v.company_id = o.company_id
+    AND v.orchestration_id = o.id AND v.version = o.version WHERE o.company_id = ? AND o.id = ?`, [company, id])
+  if (!row) notFound('Orchestration not found.')
+  return { ...row, config: readOrchestrationConfig(row.config) }
+}
+
+export async function orchestrationVersion(query, company, id, version) {
+  const row = await first(query, 'SELECT version, config, actor_id, created_at FROM orchestration_versions WHERE company_id = ? AND orchestration_id = ? AND version = ?', [company, id, version])
+  if (!row) notFound('Configuration version not found.')
+  return { ...row, config: readOrchestrationConfig(row.config) }
+}
+
+export function saveOrchestration(db, actor, company, { id, expected, config, action = 'saved', restoreVersion }) {
+  return tenantWrite(db, actor, company, async query => {
+    const previous = id ? await orchestrationDetails(query, company, id) : undefined
+    if (previous && expected !== previous.version) fail('Someone changed this configuration. Reload it before saving.', 409)
+    if (previous?.archived && action !== 'restored') fail('Restore a configuration version to edit this archived orchestration.', 409)
+    if (action === 'restored') config = (await orchestrationVersion(query, company, id, restoreVersion)).config
+    if (action === 'archived') config = { ...previous.config, active: false }
+    if (action === 'activated' || action === 'deactivated') config = { ...previous.config, active: action === 'activated' }
+    await knownPermissions(query, company, config)
+    const inputCount = inputParameterCount(config.inputSchema)
+    const fields = Object.keys({ ...previous?.config, ...config }).filter(key => !isDeepStrictEqual(previous?.config[key], config[key]))
+    if (previous && !fields.length && !['restored', 'archived'].includes(action)) return previous
+    const version = (previous?.version ?? 0) + 1
+    const key = id ?? randomUUID()
+    const archived = action === 'archived'
+    const data = [config.toolName, config.displayName, config.endpoint, config.category, config.operation, config.active, archived, version, inputCount]
+    if (previous) await query(`UPDATE orchestrations SET tool_name = ?, display_name = ?, endpoint = ?, category = ?, operation = ?, active = ?,
+      archived = ?, version = ?, input_count = ?, updated_at = CURRENT_TIMESTAMP(3) WHERE company_id = ? AND id = ?`, [...data, company, key])
+    else await query(`INSERT INTO orchestrations (tool_name, display_name, endpoint, category, operation, active, archived, version, input_count,
+      company_id, id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [...data, company, key])
+    await query(`INSERT INTO orchestration_versions (company_id, orchestration_id, version, config, actor_id) VALUES (?, ?, ?, ?, ?)`,
+      [company, key, version, json(config), actor.id])
+    const event = previous ? action : action === 'duplicated' ? action : 'registered'
+    const labels = { saved: 'Updated', registered: 'Registered', duplicated: 'Duplicated', activated: 'Activated', deactivated: 'Deactivated', archived: 'Archived', restored: 'Restored' }
+    await audit(query, actor, company, 'orchestration.' + event, 'orchestration', key, labels[event] + ' an orchestration configuration.', {
+      fields, previousVersion: previous?.version ?? null, version, active: config.active, ...(restoreVersion && { restoredFrom: restoreVersion }),
+    })
+    return orchestrationDetails(query, company, key)
+  })
+}
+
+export function platformSettings(db, actor, body) {
+  platformOnly(actor)
+  const settings = {
+    name: string(body.name, 'platform name', 160),
+    supportEmail: string(body.supportEmail, 'support email', 254, false, body.supportEmail ? emailPattern : undefined),
+    instructions: string(body.instructions, 'platform instructions', 8000, false),
+  }
+  return db.transaction(async query => {
+    const previous = await first(query, 'SELECT settings FROM platform_settings WHERE id = 1 FOR UPDATE')
+    if (previous) await query('UPDATE platform_settings SET settings = ?, updated_at = CURRENT_TIMESTAMP(3) WHERE id = 1', [json(settings)])
+    else await query('INSERT INTO platform_settings (id, settings) VALUES (1, ?)', [json(settings)])
+    if (!isDeepStrictEqual(settings, decoded(previous?.settings))) await audit(query, actor, null, 'platform.settings_updated', 'platform', 'platform', 'Updated platform settings.')
+    return settings
+  })
+}
