@@ -158,6 +158,9 @@ async function handle(req, res) {
   res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
   const url = new URL(req.url, origin)
   const path = url.pathname
+  if (path === '/health' && (req.method === 'GET' || req.method === 'HEAD')) {
+    return json(res, 200, { status: 'ok' })
+  }
   const sessionId = readCookie(req, sessionCookie)
   const session = active(sessions, sessionId)
   if (req.method === 'POST' && req.headers.origin !== origin) {
