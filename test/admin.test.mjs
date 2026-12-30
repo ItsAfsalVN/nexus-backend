@@ -79,12 +79,17 @@ test('imports Swagger JSON and OpenAPI YAML with local references and multiple o
   const swagger = {
     swagger: '2.0', host: 'private.example.test', securityDefinitions: { secret: { type: 'apiKey', name: 'x-secret' } },
     definitions: { Input: { type: 'object', properties: { OrderType: { type: 'string', enum: ['S1'], default: 'S1' } }, required: ['OrderType'] } },
-    paths: { '/jderest/orchestrator/IT_GetOrders': { post: {
-      operationId: 'order_list', parameters: [{ in: 'body', schema: { $ref: '#/definitions/Input' } }],
-      responses: { 200: { schema: { type: 'array', items: { type: 'integer' } } } },
-    } } },
+    paths: { '/jderest/orchestrator/IT_GetOrders': {
+      get: { operationId: 'get_order_list', parameters: [{ in: 'query', name: 'OrderType', type: 'string' }] },
+      post: {
+        operationId: 'order_list', parameters: [{ in: 'body', schema: { $ref: '#/definitions/Input' } }],
+        responses: { 200: { schema: { type: 'array', items: { type: 'integer' } } } },
+      },
+    } },
   }
-  const [row] = importOperations(JSON.stringify(swagger))
+  const importedSwagger = importOperations(JSON.stringify(swagger))
+  assert.equal(importedSwagger.length, 1)
+  const [row] = importedSwagger
   assert.equal(row.config.endpoint, 'IT_GetOrders')
   assert.equal(row.config.httpMethod, 'POST')
   assert.equal(row.config.inputSchema.properties.OrderType.default, 'S1')
@@ -116,6 +121,8 @@ paths:
   assert.equal(results.length, 2)
   assert.deepEqual(results[0].config.outputSchema.properties['Order Number'].type, ['string', 'null'])
   assert.match(results[1].error, /local/)
+  assert.deepEqual(importOperations('```yaml\n' + yaml + '\n```'), results)
+  assert.throws(() => importOperations('Loading older messages…\n' + yaml + '\nDocument\n' + yaml), /contains multiple API definitions/)
 })
 
 test('tenant APIs enforce membership, version configuration, and record sanitized audit and execution metadata', async t => {

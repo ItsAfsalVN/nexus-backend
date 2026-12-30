@@ -296,12 +296,17 @@ export function permitted(permission, member) {
 const methods = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS', 'TRACE']
 export function importOperations(source) {
   if (typeof source !== 'string' || source.length > 450_000) fail('Upload or paste a Swagger or OpenAPI definition up to 450 KB.')
+  const fenced = /^```(?:json|ya?ml)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/i.exec(source.trim())
+  const definition = fenced?.[1] ?? source
   let spec
   try {
-    const doc = parseDocument(source, { schema: 'core', strict: true, uniqueKeys: true })
+    const doc = parseDocument(definition, { schema: 'core', strict: true, uniqueKeys: true })
     if (doc.errors.length) throw doc.errors[0]
     spec = doc.toJS({ maxAliasCount: 0 })
   } catch (error) {
+    if ((definition.match(/^(?:swagger|openapi):[ \t]*['"]?\d/gm)?.length ?? 0) > 1) {
+      fail('The paste contains multiple API definitions. Copy one complete Swagger or OpenAPI definition without the surrounding chat text.')
+    }
     fail('Could not parse the definition. ' + error.message.split('\n')[0].slice(0, 220))
   }
   bounded(spec, 'API definition')
@@ -409,7 +414,16 @@ export function importOperations(source) {
     }
   }
   if (!result.length) fail('No operations were found in this definition.')
-  return result
+  const orchestrations = new Map()
+  for (const entry of result) {
+    const key = entry.config?.endpoint.toLowerCase() ?? entry.path.split('/').filter(Boolean).at(-1)?.toLowerCase() ?? entry.path
+    const current = orchestrations.get(key)
+    // Prefer POST for JDE's JSON request body, but keep a valid alternative when POST cannot be imported.
+    if (!current || (entry.config && (!current.config || (entry.method === 'POST' && current.method !== 'POST')))) {
+      orchestrations.set(key, entry)
+    }
+  }
+  return [...orchestrations.values()]
 }
 
 let activeValidators = 0
