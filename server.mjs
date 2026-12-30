@@ -194,7 +194,7 @@ async function handle(req, res) {
     const prior = readCookie(req, pendingCookie)
     pending.delete(prior)
     const flow = { state: id(), nonce: id(), verifier: id(), client: live.begin(), expires: Date.now() + 600_000,
-      destination: url.searchParams.get('next') === 'admin' ? '/admin' : '/' }
+      destination: url.searchParams.get('next') === 'admin' ? '/?next=admin' : '/' }
     const challenge = createHash('sha256').update(flow.verifier).digest('base64url')
     const signInUrl = await live.signInUrl(flow.client, { ...flow, challenge })
     const flowId = id()
