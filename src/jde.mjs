@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 
 const scope = new Set(['account', 'purchase.list', 'purchase.details', 'purchase.print', 'sales.list', 'sales.details', 'sales.print'])
 const wrappers = {
@@ -64,21 +65,29 @@ function payload(reply, operation, requestId) {
   return value.data
 }
 
-export async function verifyJde(agent, session) {
-  if (session.jde) return publicJde(session.jde)
+export async function verifyJde(agent, session, authentication) {
+  if (session.jde && isDeepStrictEqual(session.jdeAuthentication, authentication)) return publicJde(session.jde)
   // This first turn has no prior chat history and accepts no browser-supplied identity fields.
   const control = {}
-  const result = await exchange(agent, session, control, 'authenticate', {})
-  const profile = normalizedProfile(result.data)
+  const requestId = randomUUID()
+  const request = requestEvent(requestId, 'authenticate', {}, undefined, undefined, session.agentCaller)
+  if (authentication) request.value.authentication = authentication
+  const reply = await agent.turn(session, control, request)
+  const profile = normalizedProfile(payload(reply, 'authenticate', requestId))
+  if (session.jde) session.chats?.clear()
   session.jde = profile
+  session.jdeAuthentication = authentication
   session.jdeControl = control
   session.orderContexts = new Map()
   session.printRequests = new Map()
   return publicJde(profile)
 }
 
-export function requireJde(session) {
+export function requireJde(session, authentication = session.jdeAuthentication) {
   if (!session.jde) throw fail(403, 'Verify your JDE account before using the order workspace.')
+  if (!isDeepStrictEqual(session.jdeAuthentication, authentication)) {
+    throw fail(403, 'Your company’s JDE authentication changed. Sign in again to verify your account.')
+  }
   return session.jde
 }
 

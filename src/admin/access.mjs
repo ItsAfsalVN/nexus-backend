@@ -1,14 +1,26 @@
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
-import { fail, uuidPattern } from './config.mjs'
+import { decoded, defaultVerificationOrchestration, fail, uuidPattern } from './config.mjs'
 
 const hash = value => createHash('sha256').update(value).digest()
 export const first = async (query, sql, args = []) => (await query(sql, args))[0]
 
-export const defaultVerificationOrchestration = 'IT_ORCH_AuthenticateUser'
+export async function activeVerificationOrchestration(query, company, endpoint) {
+  const candidates = await query(`SELECT DISTINCT endpoint FROM orchestrations WHERE company_id = ?
+    AND active = 1 AND archived = 0 AND (operation = 'authentication' OR LOWER(endpoint) = LOWER(?))
+    ${endpoint ? 'AND LOWER(endpoint) = LOWER(?)' : ''} ORDER BY endpoint`,
+  endpoint ? [company, defaultVerificationOrchestration, endpoint] : [company, defaultVerificationOrchestration])
+  if (candidates.length === 1) return candidates[0]
+  return candidates.find(candidate => candidate.endpoint.toLowerCase() === defaultVerificationOrchestration.toLowerCase())
+}
 
-export function activeVerificationOrchestration(query, company, endpoint) {
-  return first(query, `SELECT id FROM orchestrations WHERE company_id = ? AND LOWER(endpoint) = LOWER(?)
-    AND active = 1 AND archived = 0 LIMIT 1`, [company, endpoint || defaultVerificationOrchestration])
+export async function requireChatAuthentication(db, session) {
+  const company = await requireWorkspaceAccess(db, session)
+  const mapping = await first(db.query, "SELECT jde_connection FROM connector_mappings WHERE company_id = ? AND status = 'configured'", [company])
+  const connection = decoded(mapping?.jde_connection)
+  const orchestration = await activeVerificationOrchestration(db.query, company, connection?.verificationOrchestration)
+  if (!orchestration) fail('Your company needs an active authentication orchestration. Ask your company administrator to configure it.', 403)
+  const baseUrl = connection?.verificationBaseUrl || connection?.baseUrl
+  return { companyId: company, orchestration: orchestration.endpoint, ...(baseUrl ? { baseUrl } : {}) }
 }
 
 export function accessPolicy(env = process.env) {
@@ -126,4 +138,5 @@ export async function requireWorkspaceAccess(db, session) {
       VALUES (?, ?, ?, 'membership.created', 'user', ?, 'Joined through the registered Entra tenant.', '{}')`,
     [randomUUID(), id, user, user])
   })
+  return company.company_id
 }

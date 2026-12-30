@@ -9,7 +9,10 @@ export const endpointPattern = /^[A-Za-z][A-Za-z0-9_]{0,159}$/
 export const toolPattern = /^[a-zA-Z0-9_-]{1,64}$/
 export const uuidPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i
 export const slugPattern = /^[a-z0-9]+(?:[-_][a-z0-9]+)*$/
-export const operations = ['read_only', 'report_submission', 'data_modification']
+export const operations = ['read_only', 'report_submission', 'data_modification', 'authentication']
+export const defaultVerificationOrchestration = 'IT_ORCH_AuthenticateUser'
+export const isAuthenticationOrchestration = (operation, endpoint) =>
+  operation === 'authentication' || endpoint.toLowerCase() === defaultVerificationOrchestration.toLowerCase()
 export const roles = ['company_admin', 'user']
 export const json = value => JSON.stringify(value)
 export const decoded = value => typeof value === 'string' ? JSON.parse(value) : value
@@ -251,7 +254,7 @@ export function configuration(input) {
   }
   const operation = choice(input.operation, operations, 'operation type')
   const requiresConfirmation = boolean(input.requiresConfirmation ?? false, 'Confirmation required')
-  if (operation !== 'read_only' && (!requiresConfirmation || permissions.mode !== 'restricted')) {
+  if (['report_submission', 'data_modification'].includes(operation) && (!requiresConfirmation || permissions.mode !== 'restricted')) {
     fail('Report and data-changing operations require confirmation and restricted permissions.')
   }
   return {
@@ -266,7 +269,7 @@ export function configuration(input) {
     inputSchema, outputSchema, sources, permissions,
     presentation: presentation(input.presentation),
     instructions: string(input.instructions, 'business instructions', 16000, false),
-    requiresConfirmation,
+    requiresConfirmation: operation !== 'authentication' && requiresConfirmation,
     active: boolean(input.active ?? false, 'Active status'),
     ...(own(input, 'sample') ? { sample: bounded(input.sample, 'Sample response') } : {}),
   }
@@ -399,11 +402,13 @@ export function importOperations(source) {
         schema(output, 'Imported output schema')
         const operationId = string(operation.operationId, 'operation ID', 200, false)
         const toolName = (operationId || endpoint).toLowerCase().replace(/[^a-z0-9_-]/g, '_').slice(0, 64)
+        const authentication = isAuthenticationOrchestration(undefined, endpoint)
+        const readOnly = method === 'GET' || method === 'HEAD'
         result.push({ path, method, config: {
           operationId, httpMethod: method, endpoint, toolName, displayName: operation.summary || operationId || endpoint,
           description: operation.description || operation.summary || '', category: operation.tags?.[0] || '',
-          operation: method === 'GET' || method === 'HEAD' ? 'read_only' : 'data_modification',
-          requiresConfirmation: method !== 'GET' && method !== 'HEAD',
+          operation: authentication ? 'authentication' : readOnly ? 'read_only' : 'data_modification',
+          requiresConfirmation: !authentication && !readOnly,
           inputSchema: input, outputSchema: output,
         } })
       } catch (error) {

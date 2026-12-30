@@ -14,11 +14,11 @@ In shared-agent service mode, only the backend application identity may reach th
 
 ## Request and response fields
 
-Each request carries `{ version, requestId, operation, input, companyScope?, context? }`. Optional inputs are omitted.
+Each request carries `{ version, requestId, operation, input, companyScope?, context? }`. The `authenticate` event also carries server-selected `authentication: { companyId, orchestration, baseUrl? }` from the user's registered company and active authentication orchestration. The deterministic topic should select the approved company connector using that metadata, confirm its binding to the caller, and invoke the named orchestration. If `baseUrl` is absent, use the company's existing connector destination. Never allow user input or chat text to supply this metadata.
 
 | Operation | Agent routing | Input | Success data |
 | --- | --- | --- | --- |
-| `authenticate` | `IT_ORCH_AuthenticateUser` for the trusted caller | Empty object | `AddressNumber` as a positive integer, `AlphaName`, `SearchType`, an opaque `companyScope` identifier, and the capability list described below |
+| `authenticate` | The registered company authentication orchestration, typically `IT_ORCH_AuthenticateUser`, for the trusted caller | Empty object | `AddressNumber` as a positive integer, `AlphaName`, `SearchType`, an opaque `companyScope` identifier, and the capability list described below |
 | `account` | `IT_ORCH_GetAddressBookInfo` | `AddressNumber` | `AlphaName`, `LongAddressNumber`, `BusinessUnit`, `AddressLine`, `City`, `Country`, `CountyAddress`, `State`, `PostalCode`. Format address output as display strings |
 | `purchase.list` | `IT_ORCH_GetPurchaseOrders` | `AddressNumber`, `MaximumRecords`, optional `OrderNumber`, `OrderType`, `FromDate`, `ToDate` | `IT_DREQ_GetPurchaseOrders` wrapper |
 | `sales.list` | `IT_ORCH_GetSalesOrders` | Same as purchase list | `IT_DREQ_GetSalesOrders` wrapper |

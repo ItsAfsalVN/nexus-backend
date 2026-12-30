@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { actionJde, chatJde, publicJde, verifyJde } from '../src/jde.mjs'
+import { actionJde, chatJde, publicJde, requireJde, verifyJde } from '../src/jde.mjs'
 import { microsoft } from '../src/microsoft.mjs'
 
 const identity = {
@@ -57,6 +57,18 @@ test('JDE is required before chat or operations and a failed verification grants
   assert.equal(publicJde(session.jde), undefined)
   assert.deepEqual(requests[0].input, {})
   assert.equal(requests[0].companyScope, undefined)
+})
+
+test('verification sends the server-selected company orchestration and rejects stale profiles', async () => {
+  const { agent, session, requests } = fixture()
+  const authentication = { companyId: 'company-a', orchestration: 'IT_ORCH_VerifyCompanyUser', baseUrl: 'https://jde.example.test:8443' }
+  await verifyJde(agent, session, authentication)
+  assert.deepEqual(requests[0].authentication, authentication)
+  assert.deepEqual(requests[0].input, {})
+  await verifyJde(agent, session, { ...authentication })
+  assert.equal(requests.length, 1)
+  assert.throws(() => requireJde(session, { ...authentication, orchestration: 'IT_ORCH_VerifyOtherUser' }), { status: 403 })
+  assert.equal(requireJde(session, authentication).addressNumber, identity.AddressNumber)
 })
 
 test('V, C and Other are display groups and no permission is inferred from SearchType', async () => {

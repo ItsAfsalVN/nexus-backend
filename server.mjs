@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { actionJde, chatJde, publicJde, requireJde, verifyJde } from './src/jde.mjs'
 import { administration } from './src/admin/api.mjs'
 import { database } from './src/admin/db.mjs'
-import { requireWorkspaceAccess } from './src/admin/access.mjs'
+import { requireChatAuthentication, requireWorkspaceAccess } from './src/admin/access.mjs'
 
 try {
   process.loadEnvFile(fileURLToPath(new URL('./.env', import.meta.url)))
@@ -215,6 +215,14 @@ async function handle(req, res) {
     }
     try {
       const identity = await live.finish(flow.client, { code, verifier: flow.verifier, nonce: flow.nonce })
+      if (flow.destination === '/') {
+        try {
+          await requireWorkspaceAccess(db, identity)
+        } catch (error) {
+          // Keep Microsoft sign-in available for administrators. The chatbot request checks access again and reports the denial.
+          if (!error.status || error.status >= 500) console.error('Chatbot onboarding failed', error.code || error.name)
+        }
+      }
       sessions.delete(sessionId)
       if (sessions.size >= 1000) return redirect(res, '/?signIn=busy', [clear])
       const key = id()
@@ -234,17 +242,18 @@ async function handle(req, res) {
   if (req.method === 'POST' && (path === '/api/jde/profile' || path === '/api/jde/action')) {
     if (!session) return json(res, 401, { error: 'Sign in with Microsoft to use the order workspace.' })
     if (!agentConfigured) return json(res, 503, { error: 'Connect Copilot Studio to use the order workspace.' })
-    await requireWorkspaceAccess(db, session)
+    const authentication = await requireChatAuthentication(db, session)
     const body = await readJson(req)
-    return json(res, 200, await businessRequest(sessionId, session, () =>
-      path === '/api/jde/profile' ? verifyJde(live, session) : actionJde(live, session, body),
-    ))
+    const run = path === '/api/jde/profile' ? () => verifyJde(live, session, authentication) : () => {
+      requireJde(session, authentication)
+      return actionJde(live, session, body)
+    }
+    return json(res, 200, await businessRequest(sessionId, session, run))
   }
   if (req.method === 'POST' && path === '/api/chat') {
     if (!session) return json(res, 401, { error: 'Sign in with your Microsoft work account to chat.' })
     if (!agentConfigured) return json(res, 503, { error: 'Connect Copilot Studio to chat.' })
-    await requireWorkspaceAccess(db, session)
-    requireJde(session)
+    requireJde(session, await requireChatAuthentication(db, session))
     const body = await readJson(req)
     const message = typeof body?.message === 'string' ? body.message.trim() : ''
     const chatId = body?.chatId

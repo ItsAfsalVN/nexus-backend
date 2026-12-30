@@ -3,7 +3,7 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
-import { requireWorkspaceAccess } from '../src/admin/access.mjs'
+import { requireChatAuthentication, requireWorkspaceAccess } from '../src/admin/access.mjs'
 import { administration } from '../src/admin/api.mjs'
 import { configuration, importOperations, preview, schema, validateInWorker } from '../src/admin/config.mjs'
 import { recordExecution } from '../src/admin/execution-log.mjs'
@@ -213,7 +213,7 @@ test('tenant APIs enforce membership, version configuration, and record sanitize
   assert.deepEqual(restoredLegacy.config.permissions, { mode: 'restricted', roles: [], users: [] })
   await call(northAdmin, base + '/archived' + northScope, { expected: 3 })
   assert.deepEqual((await call(undefined, service, undefined, headers)).orchestrations, [])
-  assert.equal((await call(northAdmin, 'orchestrations' + northScope + '&status=archived')).items[0].id, first.id)
+  assert.ok((await call(northAdmin, 'orchestrations' + northScope + '&status=archived')).items.some(item => item.id === first.id))
   assert.equal((await call(northAdmin, 'overview' + northScope)).executions.rate, null)
   const saved = await recordExecution(db, { companyId: north.id, orchestrationId: rejected.id, userId: record.id, version: 1, status: 'failed',
     startedAt: '2026-08-01T12:00:00Z', completedAt: '2026-08-01T12:00:01Z', request: { parameterCount: 2, authorization: 'sensitive' },
@@ -269,6 +269,13 @@ test('company registration gates chatbot enrollment and scopes restricted orches
   await requireWorkspaceAccess(db, allowed)
   await requireWorkspaceAccess(db, colleague)
   const scope = '?company=' + company.id
+  await assert.rejects(requireChatAuthentication(db, outsider), /company has not been registered/)
+  await assert.rejects(requireChatAuthentication(db, allowed), /active authentication orchestration/)
+  const authentication = await call(administrator, 'orchestrations' + scope, {
+    ...draft, endpoint: 'IT_ORCH_VerifyCompanyUser', toolName: 'verify_company_user', operation: 'authentication',
+    permissions: { mode: 'members' },
+  })
+  assert.deepEqual(await requireChatAuthentication(db, allowed), { companyId: company.id, orchestration: 'IT_ORCH_VerifyCompanyUser' })
   await assert.rejects(call(administrator, 'users' + scope, enrol(outsider)), { status: 403 })
   await call(administrator, 'users' + scope, enrol(guest))
   await requireWorkspaceAccess(db, guest)
@@ -290,6 +297,8 @@ test('company registration gates chatbot enrollment and scopes restricted orches
   const headers = { authorization: 'Bearer ' + token }
   assert.deepEqual((await call(undefined, service + allowedRecord.id, undefined, headers)).orchestrations.map(item => item.id), [tool.id])
   assert.deepEqual((await call(undefined, service + colleagueRecord.id, undefined, headers)).orchestrations, [])
+  await call(administrator, 'orchestrations/' + authentication.id + '/deactivated' + scope, { expected: authentication.version })
+  await assert.rejects(requireChatAuthentication(db, allowed), /active authentication orchestration/)
   await call(administrator, 'users/' + allowedRecord.id + scope, { role: 'user', active: false })
   await assert.rejects(requireWorkspaceAccess(db, allowed), { status: 403 })
   await call(platform, 'users/' + adminRecord.id + scope, { role: 'company_admin', active: false })
