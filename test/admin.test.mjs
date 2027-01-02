@@ -38,7 +38,8 @@ async function fixture(t) {
   const sqlite = new DatabaseSync(':memory:')
   t.after(() => sqlite.close())
   // Run the same tables and constraints with the engine-specific syntax translated for this test.
-  for (const migration of ['001_admin.sql', '002_company_tenants.sql', '003_company_jde_connection.sql', '004_company_customer_chat.sql', '006_company_onboarding_requests.sql']) {
+  for (const migration of ['001_admin.sql', '002_company_tenants.sql', '003_company_jde_connection.sql', '004_company_customer_chat.sql',
+    '006_company_onboarding_requests.sql', '007_company_onboarding_credentials.sql']) {
     const sql = await readFile(new URL('../migrations/' + migration, import.meta.url), 'utf8')
     sqlite.exec(sql.replace(/^\s*KEY \w+ \([^\n]+\),\r?\n/gm, '').replaceAll('CURRENT_TIMESTAMP(3)', 'CURRENT_TIMESTAMP'))
   }
@@ -86,9 +87,10 @@ test('self-service onboarding gates tenant access on credential handoff and supe
   requester.microsoftIdentity.tenantId = colleague.microsoftIdentity.tenantId = customerTenant
   colleague.microsoftIdentity.userType = 'Member'
   requester.companyClaimExpires = Date.now() + 60_000
+  const credentialKey = randomBytes(32)
   const handle = administration(db, {
     env: { NEXUS_SUPER_ADMINS: tenantId + ':' + platform.microsoftIdentity.objectId },
-    readBody: req => req.body, send: (_res, _status, data) => data,
+    readBody: req => req.body, send: (_res, _status, data) => data, credentialKey,
   })
   const call = (identity, path, body) => handle({ headers: {}, method: body ? 'POST' : 'GET', body }, {},
     new URL('/api/admin/' + path, 'http://localhost'), identity)
@@ -104,23 +106,46 @@ test('self-service onboarding gates tenant access on credential handoff and supe
   const path = 'companies/' + company.id
   await assert.rejects(call(platform, path, { name: company.name, active: true }), /Approve the company/)
   await assert.rejects(call(platform, path + '/approve', { connectorReady: true }), /submit the connection/)
-  const vaultUrl = 'https://vault.example.test/company/connection'
   const orchestratorUrl = 'https://jde.example.test/orchestrator'
-  await assert.rejects(submitCompanyOnboarding(db, colleague, { orchestratorUrl, credentialVaultUrl: vaultUrl }), { status: 403 })
-  await assert.rejects(submitCompanyOnboarding(db, requester, { orchestratorUrl, credentialVaultUrl: vaultUrl + '#token' }), { status: 400 })
-  await submitCompanyOnboarding(db, requester, { orchestratorUrl, credentialVaultUrl: vaultUrl })
-  assert.equal(await companyOnboarding(db, colleague), 'pending')
+  await assert.rejects(submitCompanyOnboarding(db, colleague, { orchestratorUrl }), { status: 403 })
+  await assert.rejects(submitCompanyOnboarding(db, requester, { orchestratorUrl: 'https://user:secret@jde.example.test' }), { status: 400 })
+  await submitCompanyOnboarding(db, requester, { orchestratorUrl })
+  assert.equal(await companyOnboarding(db, requester), 'pending')
+  assert.equal(await companyOnboarding(db, colleague), 'awaitingApproval')
   await assert.rejects(call(requester, path), { status: 403 })
-  assert.equal((await call(platform, path)).onboarding.credential_vault_url, vaultUrl)
+  assert.equal((await call(platform, path)).onboarding.orchestrator_url, orchestratorUrl)
   await assert.rejects(call(requester, path + '/approve', { connectorReady: true }), { status: 403 })
   await assert.rejects(call(platform, path + '/approve', { connectorReady: true }), /configured connector/)
+  const credentials = { username: 'fixture-jde-integration', password: ' fixture-only-password ' }
+  await assert.rejects(submitCompanyOnboarding(db, requester, { credentials }), { status: 503 })
+  await submitCompanyOnboarding(db, requester, { credentials }, credentialKey)
+  const details = await call(platform, path)
+  assert.ok(details.onboarding.credential_revision)
+  assert.ok(!JSON.stringify(details).includes(credentials.username))
+  const [shared] = await db.query('SELECT encrypted_credentials FROM company_onboarding_credentials WHERE company_id = ?', [company.id])
+  assert.ok(!Buffer.from(shared.encrypted_credentials).includes(Buffer.from(credentials.password)))
+  await assert.rejects(call(requester, path + '/credentials', {}), { status: 403 })
+  await assert.rejects(call(platform, path + '/credentials', {}), { status: 428 })
+  platform.signedInAt = Date.now()
+  assert.deepEqual(await call(platform, path + '/credentials', {}), credentials)
+  await db.query("UPDATE company_onboarding_credentials SET expires_at = '2000-01-01' WHERE company_id = ?", [company.id])
+  await assert.rejects(call(platform, path + '/credentials', {}), { status: 404 })
+  await submitCompanyOnboarding(db, requester, { credentials }, credentialKey)
   await call(platform, 'orchestrations?company=' + company.id, {
     ...draft, endpoint: 'IT_ORCH_AuthenticateUser', toolName: 'verify_user', operation: 'authentication', permissions: { mode: 'members' },
   })
   await call(platform, path + '/mapping', { status: 'configured', tool: 'tenant_connector', jdeConnection: { baseUrl: orchestratorUrl } })
-  const approved = await call(platform, path + '/approve', { connectorReady: true })
+  await assert.rejects(call(platform, path + '/approve', { connectorReady: true, credentialRevision: details.onboarding.credential_revision }), /credentials changed/)
+  const { credential_revision: credentialRevision } = (await call(platform, path)).onboarding
+  const approved = await call(platform, path + '/approve', { connectorReady: true, credentialRevision })
   assert.ok(approved.chatbot_ready)
   assert.equal(approved.onboarding.credential_vault_url, null)
+  assert.equal(approved.onboarding.credential_revision, null)
+  assert.deepEqual(await db.query('SELECT revision FROM company_onboarding_credentials WHERE company_id = ?', [company.id]), [])
+  await assert.rejects(submitCompanyOnboarding(db, requester, { credentials }, credentialKey), { status: 409 })
+  const events = await db.query('SELECT action, summary, changes FROM audit_logs WHERE company_id = ?', [company.id])
+  assert.ok(events.some(event => event.action === 'company.onboarding_credentials_viewed'))
+  assert.ok(!JSON.stringify(events).includes(credentials.password.trim()))
   assert.equal(await companyOnboarding(db, colleague), undefined)
   assert.equal((await call(requester, 'context')).actor.role, 'company_admin')
   assert.equal(await requireWorkspaceAccess(db, colleague), company.id)

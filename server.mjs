@@ -7,6 +7,7 @@ import { actionJde, chatJde, publicJde, requireJde, verifyJde } from './src/jde.
 import { administration } from './src/admin/api.mjs'
 import { companyOnboarding, onboardCompany, submitCompanyOnboarding } from './src/admin/actions.mjs'
 import { database } from './src/admin/db.mjs'
+import { onboardingCredentialKey } from './src/admin/onboarding-credentials.mjs'
 import { requireChatAuthentication, requireWorkspaceAccess, selectPartnerCompany } from './src/admin/access.mjs'
 import { customerChatCompanies } from './src/admin/queries.mjs'
 import { partnerProviders } from './src/partners.mjs'
@@ -35,6 +36,12 @@ const settings = {
 }
 const guid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i
 const selfOnboarding = process.env.NEXUS_COMPANY_SELF_ONBOARDING === 'true'
+const onboardingAdminEmail = process.env.NEXUS_ONBOARDING_ADMIN_EMAIL?.trim()
+if (selfOnboarding && onboardingAdminEmail && !/^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z0-9]+$/i.test(onboardingAdminEmail)) {
+  throw new Error('NEXUS_ONBOARDING_ADMIN_EMAIL must be a single email address.')
+}
+const localCompanyRegistration = development && ['127.0.0.1', '::1', 'localhost'].includes(host) &&
+  process.env.NEXUS_LOCAL_COMPANY_REGISTRATION === 'true'
 const service = {
   clientId: process.env.AGENT_CLIENT_ID?.trim(),
   clientSecret: process.env.AGENT_CLIENT_SECRET?.trim(),
@@ -94,13 +101,20 @@ if (selfOnboarding || s2s || Object.values(settings).some(Boolean) || agentConfi
   }
   const { microsoft } = await import('./src/microsoft.mjs')
   live = microsoft({ ...settings, connection: agentConfigured ? connection : undefined, partnerConnection, origin, s2s, selfOnboarding,
-    service: serviceConfigured ? service : undefined })
+    localCompanyRegistration, service: serviceConfigured ? service : undefined })
 }
 
 const root = fileURLToPath(new URL('../frontend/dist/', import.meta.url))
 const db = await database()
 if (selfOnboarding && !db) throw new Error('Company self-service onboarding requires the Nexus database.')
-const admin = administration(db, { readBody: readJson, send: json })
+const credentialKey = onboardingCredentialKey()
+const admin = administration(db, { readBody: readJson, send: json, credentialKey })
+if (db) {
+  const purgeExpiredCredentials = () => db.query('DELETE FROM company_onboarding_credentials WHERE expires_at <= CURRENT_TIMESTAMP(3)')
+    .catch(error => console.error('Expired onboarding credential cleanup failed', error.code || error.name))
+  void purgeExpiredCredentials()
+  setInterval(purgeExpiredCredentials, 60 * 60_000).unref()
+}
 const providers = partnerProviders(origin)
 const pending = new Map()
 const sessions = new Map()
@@ -126,7 +140,8 @@ function startSession(previous, identity) {
   if (!sessions.has(previous) && sessions.size >= 1000) return
   sessions.delete(previous)
   const key = id()
-  const session = { ...identity, chats: new Map(), workspaceId: id(), expires: Date.now() + 8 * hour * 1000 }
+  const signedInAt = Date.now()
+  const session = { ...identity, chats: new Map(), workspaceId: id(), signedInAt, expires: signedInAt + 8 * hour * 1000 }
   sessions.set(key, session)
   return { session, header: cookie(sessionCookie, key, 8 * hour) }
 }
@@ -142,6 +157,8 @@ function publicSession(session, onboarding) {
     partnerSignIn: { google: providers.has('google'), microsoft: providers.has('microsoft') },
     agentConnected: agentAvailable(session),
     companyOnboarding: onboarding,
+    onboardingCredentialHandoff: Boolean(credentialKey) && (onboarding === 'connection' || onboarding === 'pending'),
+    onboardingAdminEmail: onboarding === 'pending' ? onboardingAdminEmail || undefined : undefined,
     companyAgentSignIn: selfOnboarding && !s2s && Boolean(session?.microsoftIdentity) && agentAvailable(session),
     profile: session?.profile,
     organization: session?.organization,
@@ -251,7 +268,7 @@ async function handle(req, res) {
   if (selfOnboarding && req.method === 'POST' && path === '/api/company/onboard/submit') {
     if (!session?.microsoftIdentity) return json(res, 401, { error: 'Sign in through Company sign-in to submit the connection details.' })
     const body = await readJson(req, 9000)
-    await businessRequest(sessionId, session, () => submitCompanyOnboarding(db, session, body))
+    await businessRequest(sessionId, session, () => submitCompanyOnboarding(db, session, body, credentialKey))
     return json(res, 200, { status: 'pending' })
   }
   if (req.method === 'GET' && path === '/api/customer-chat/companies') {

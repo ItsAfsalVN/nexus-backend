@@ -328,15 +328,19 @@ test('company self-service accepts a new Entra tenant and requires a verified Gl
   const host = '11111111-1111-1111-1111-111111111111'
   const customer = '22222222-2222-2222-2222-222222222222'
   const objectId = '33333333-3333-3333-3333-333333333333'
-  const provider = microsoft({ tenantId: host, clientId: host, clientSecret: 'fixture', origin: 'http://localhost:5173', selfOnboarding: true })
+  const settings = { tenantId: host, clientId: host, clientSecret: 'fixture', origin: 'http://localhost:5173', selfOnboarding: true }
+  const provider = microsoft(settings)
+  const localProvider = microsoft({ ...settings, localCompanyRegistration: true })
   context.mock.method(globalThis, 'fetch', async () => Response.json({}))
   const claims = { tid: customer, iss: `https://login.microsoftonline.com/${customer}/v2.0`, aud: host, oid: objectId,
     exp: Date.now() / 1000 + 3600, nonce: 'verified' }
-  const finish = (extra = {}, hostOnly = false) => provider.finish({ async acquireTokenByCode() {
+  const finish = (extra = {}, hostOnly = false, auth = provider) => auth.finish({ async acquireTokenByCode() {
     return { tenantId: customer, idTokenClaims: { ...claims, ...extra }, account: { username: 'fixture@example.test' }, accessToken: 'fixture' }
   } }, { code: 'fixture', verifier: 'fixture', nonce: 'verified', hostOnly })
   assert.equal((await finish()).companyClaimExpires, undefined)
   assert.ok((await finish({ wids: ['62e90394-69f5-4237-9190-012177145e10'] })).companyClaimExpires > Date.now())
+  assert.ok((await finish({}, false, localProvider)).companyClaimExpires > Date.now())
+  await assert.rejects(finish({ nonce: 'wrong' }, false, localProvider), { errorCode: 'nonce_mismatch' })
   await assert.rejects(finish({ iss: 'https://login.microsoftonline.com/unrelated/v2.0' }), { errorCode: 'unexpected_identity' })
   await assert.rejects(finish({}, true), { errorCode: 'unexpected_identity' })
 })

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { activeCompanyAdmin, activeVerificationOrchestration, first, scope } from './access.mjs'
 import { boolean, bounded, choice, decoded, endpointPattern, fail, inputParameterCount, json, object, own, readOrchestrationConfig, roles, slugPattern, string, uuidPattern } from './config.mjs'
+import { credentialLifetime, decryptOnboardingCredentials, encryptOnboardingCredentials } from './onboarding-credentials.mjs'
 
 const connectorStatuses = ['not_configured', 'pending', 'configured']
 const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
@@ -30,7 +31,10 @@ export async function companyDetails(query, actor, id) {
   if (!info) notFound('Company not found.')
   const mapping = actor.superAdmin ? await first(query, 'SELECT tool, status, jde_connection FROM connector_mappings WHERE company_id = ?', [id]) : undefined
   const onboarding = actor.superAdmin ? await first(query, `SELECT r.requested_at, r.submitted_at, r.approved_at, r.orchestrator_url,
-    r.credential_vault_url, u.display_name, u.email FROM company_onboarding_requests r JOIN users u ON u.id = r.requester_id WHERE r.company_id = ?`, [id]) : undefined
+    r.credential_vault_url, u.display_name, u.email, c.revision AS credential_revision, c.expires_at AS credential_expires_at
+    FROM company_onboarding_requests r JOIN users u ON u.id = r.requester_id
+    LEFT JOIN company_onboarding_credentials c ON c.company_id = r.company_id AND c.expires_at > CURRENT_TIMESTAMP(3)
+    WHERE r.company_id = ?`, [id]) : undefined
   const chatbotReady = !!(info.active && info.tenant_id && await activeCompanyAdmin(query, id, info.tenant_id))
   return { ...info, settings: decoded(info.settings), chatbot_ready: chatbotReady, onboarding,
     mapping: mapping && { tool: mapping.tool, status: mapping.status, jdeConnection: decoded(mapping.jde_connection) } }
@@ -68,8 +72,9 @@ export async function companyOnboarding(db, session) {
     LEFT JOIN users u ON u.id = r.requester_id WHERE t.tenant_id = ?`, [tenant])
   if (registered) {
     if (!registered.request_id || registered.approved_at) return
-    if (registered.submitted_at) return 'pending'
-    return registered.active && registered.object_id === session.microsoftIdentity.objectId.toLowerCase() ? 'connection' : 'awaitingConnection'
+    const requester = registered.active && registered.object_id === session.microsoftIdentity.objectId.toLowerCase()
+    if (registered.submitted_at) return requester ? 'pending' : 'awaitingApproval'
+    return requester ? 'connection' : 'awaitingConnection'
   }
   return session.companyClaimExpires > Date.now() ? 'register' : 'requiresAdmin'
 }
@@ -114,32 +119,64 @@ export async function onboardCompany(db, session, body) {
   }
 }
 
-export async function submitCompanyOnboarding(db, session, body) {
+export async function submitCompanyOnboarding(db, session, body, credentialKey) {
   if (!session?.microsoftIdentity) fail('Sign in through Company sign-in to submit the connection details.', 401)
   if (!db) fail('Company registration is temporarily unavailable.', 503)
   const { tenantId, objectId } = session.microsoftIdentity
   const orchestrator = jdeBaseUrl(body?.orchestratorUrl, 'Orchestrator base URL')
-  if (!orchestrator) fail('Enter the Orchestrator base URL.')
-  const vault = URL.parse(string(body?.credentialVaultUrl, 'credential vault link', 2048))
-  if (vault?.protocol !== 'https:' || vault.username || vault.password || vault.search || vault.hash) {
-    fail('Enter an HTTPS link to the vault entry without a share token or URL parameters.')
+  const credentials = body?.credentials
+  if (credentials !== undefined) {
+    if (!credentialKey) fail('Secure credential handoff is unavailable. Contact the Nexus super admin.', 503)
+    if (typeof credentials?.username !== 'string' || !credentials.username.trim() || credentials.username.length > 254 ||
+        typeof credentials.password !== 'string' || !credentials.password || credentials.password.length > 1024) {
+      fail('Enter a valid JDE username and password.')
+    }
   }
   await db.transaction(async query => {
     const tenant = await first(query, 'SELECT company_id FROM company_tenants WHERE tenant_id = ?', [tenantId.toLowerCase()])
     if (!tenant) fail('Register your company first.', 403)
     const company = tenant.company_id
     await first(query, 'SELECT id FROM companies WHERE id = ? FOR UPDATE', [company])
-    const request = await first(query, `SELECT r.requester_id, r.submitted_at, u.active, m.role, m.active AS membership_active
+    const request = await first(query, `SELECT r.requester_id, r.submitted_at, r.approved_at, u.active, m.role, m.active AS membership_active
       FROM company_onboarding_requests r JOIN users u ON u.id = r.requester_id
       JOIN memberships m ON m.company_id = r.company_id AND m.user_id = u.id
       WHERE r.company_id = ? AND u.tenant_id = ? AND u.object_id = ?`, [company, tenantId.toLowerCase(), objectId.toLowerCase()])
     if (!request?.active || request.role !== 'company_admin' || !request.membership_active) {
       fail('The company administrator who registered the tenant must submit the connection details.', 403)
     }
-    if (request.submitted_at) return
-    await query(`UPDATE company_onboarding_requests SET orchestrator_url = ?, credential_vault_url = ?,
-      submitted_at = CURRENT_TIMESTAMP(3) WHERE company_id = ?`, [orchestrator, vault.href, company])
-    await audit(query, { id: request.requester_id }, company, 'company.onboarding_submitted', 'company', company, 'Submitted the company connection details for approval.')
+    if (request.approved_at) fail('This company has already been approved.', 409)
+    const actor = { id: request.requester_id }
+    if (!request.submitted_at) {
+      if (!orchestrator) fail('Enter the Orchestrator base URL.')
+      await query(`UPDATE company_onboarding_requests SET orchestrator_url = ?,
+        submitted_at = CURRENT_TIMESTAMP(3) WHERE company_id = ?`, [orchestrator, company])
+      await audit(query, actor, company, 'company.onboarding_submitted', 'company', company, 'Submitted the company connection details for approval.')
+    }
+    if (credentials) {
+      const revision = randomUUID()
+      const encrypted = encryptOnboardingCredentials(credentialKey, company, revision, { username: credentials.username, password: credentials.password })
+      await query('DELETE FROM company_onboarding_credentials WHERE company_id = ?', [company])
+      await query('INSERT INTO company_onboarding_credentials (company_id, revision, encrypted_credentials, expires_at) VALUES (?, ?, ?, ?)',
+        [company, revision, encrypted, new Date(Date.now() + credentialLifetime)])
+      await audit(query, actor, company, 'company.onboarding_credentials_shared', 'company', company, 'Shared encrypted JDE connection credentials for approval.')
+    }
+  })
+}
+
+export function revealCompanyCredentials(db, actor, company, session, credentialKey) {
+  platformOnly(actor)
+  if (!credentialKey) fail('Secure credential handoff is unavailable.', 503)
+  if (!(session?.signedInAt > Date.now() - 15 * 60_000)) fail('Sign in again to view the JDE credentials.', 428)
+  return tenantWrite(db, actor, company, async query => {
+    const row = await first(query, `SELECT c.revision, c.encrypted_credentials FROM company_onboarding_credentials c
+      JOIN company_onboarding_requests r ON r.company_id = c.company_id
+      WHERE c.company_id = ? AND r.approved_at IS NULL AND c.expires_at > CURRENT_TIMESTAMP(3)`, [company])
+    if (!row) notFound('The shared credentials are unavailable or expired. Ask the company administrator to resubmit them.')
+    let credentials
+    try { credentials = decryptOnboardingCredentials(credentialKey, company, row.revision, row.encrypted_credentials) }
+    catch { fail('Could not open the shared credentials. Ask the company administrator to resubmit them.', 503) }
+    await audit(query, actor, company, 'company.onboarding_credentials_viewed', 'company', company, 'Viewed the JDE connection credentials.')
+    return credentials
   })
 }
 
@@ -151,6 +188,9 @@ export function approveCompany(db, actor, company, body) {
     if (!request) notFound('Company onboarding request not found.')
     if (request.approved_at) return companyDetails(query, actor, company)
     if (!request.submitted_at) fail('The company administrator must submit the connection details first.', 409)
+    const shared = await first(query, `SELECT revision FROM company_onboarding_credentials
+      WHERE company_id = ? AND expires_at > CURRENT_TIMESTAMP(3)`, [company])
+    if (shared && shared.revision !== body.credentialRevision) fail('The shared credentials changed. Reload and confirm the connection before approval.', 409)
     const tenant = await first(query, 'SELECT tenant_id FROM company_tenants WHERE company_id = ?', [company])
     if (!tenant || !await activeCompanyAdmin(query, company, tenant.tenant_id)) fail('The company needs an active administrator.', 409)
     const mapping = await first(query, "SELECT tool, jde_connection FROM connector_mappings WHERE company_id = ? AND status = 'configured'", [company])
@@ -160,6 +200,7 @@ export function approveCompany(db, actor, company, body) {
     }
     await query(`UPDATE company_onboarding_requests SET approved_by = ?, approved_at = CURRENT_TIMESTAMP(3),
       credential_vault_url = NULL WHERE company_id = ?`, [actor.id, company])
+    await query('DELETE FROM company_onboarding_credentials WHERE company_id = ?', [company])
     await query('UPDATE companies SET active = 1, updated_at = CURRENT_TIMESTAMP(3) WHERE id = ?', [company])
     await audit(query, actor, company, 'company.onboarding_approved', 'company', company, 'Approved the company after verifying its connector and connection.', { requesterId: request.requester_id })
     return companyDetails(query, actor, company)

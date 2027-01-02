@@ -1,7 +1,7 @@
 import { accessPolicy, activeCompanyAdmin, activeVerificationOrchestration, adminCompanies, first, scope } from './access.mjs'
 import {
   approveCompany, companyDetails, createCompany, membership, notFound, orchestrationDetails, orchestrationVersion, platformOnly,
-  platformSettings, saveMapping, saveMembership, saveOrchestration, setAccountStatus, updateCompany, uuid,
+  platformSettings, revealCompanyCredentials, saveMapping, saveMembership, saveOrchestration, setAccountStatus, updateCompany, uuid,
 } from './actions.mjs'
 import { agentSchema, choice, decoded, fail, isAuthenticationOrchestration, object, permitted, preview, readOrchestrationConfig, string, toolPattern, validateInWorker } from './config.mjs'
 import { companies, filters, logQuery, orchestrations, page, statistics, users } from './queries.mjs'
@@ -51,7 +51,7 @@ async function serviceConfiguration(db, company, user, cache) {
   })
 }
 
-export function administration(db, { readBody, send, env = process.env }) {
+export function administration(db, { readBody, send, env = process.env, credentialKey }) {
   const policy = accessPolicy(env)
   const cache = new Map()
   return async function handle(req, res, url, session) {
@@ -97,6 +97,7 @@ export function administration(db, { readBody, send, env = process.env }) {
         platformOnly(actor)
         result = await saveMapping(db, actor, company, await body())
       } else if (action === 'approve' && !read) result = await approveCompany(db, actor, company, await body())
+      else if (action === 'credentials' && !read) result = await revealCompanyCredentials(db, actor, company, session, credentialKey)
     } else {
       company = await scope(query, actor, companyInput, !read || !!rawId)
       if (section === 'overview' && !rawId && read) result = await statistics(query, company, actor.superAdmin)

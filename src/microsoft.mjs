@@ -19,7 +19,8 @@ async function graph(token, path) {
   return response.json()
 }
 
-export function microsoft({ tenantId, clientId, clientSecret, connection, partnerConnection, origin, s2s, service = s2s, selfOnboarding = false }) {
+export function microsoft({ tenantId, clientId, clientSecret, connection, partnerConnection, origin, s2s, service = s2s,
+  selfOnboarding = false, localCompanyRegistration = false }) {
   const hostAuthority = 'https://login.microsoftonline.com/' + tenantId
   const authority = s2s || selfOnboarding ? 'https://login.microsoftonline.com/organizations' : hostAuthority
   const agentIdentity = service && new ConfidentialClientApplication({
@@ -74,7 +75,8 @@ export function microsoft({ tenantId, clientId, clientSecret, connection, partne
       const org = organization.status === 'fulfilled' ? organization.value.value?.[0] : undefined
       const domain = org?.verifiedDomains?.find(domain => domain.isDefault)?.name ??
         org?.verifiedDomains?.find(domain => domain.isInitial)?.name
-      const companyClaimExpires = selfOnboarding && Array.isArray(claims.wids) && claims.wids.includes(globalAdministrator)
+      const canRegisterCompany = localCompanyRegistration || (Array.isArray(claims?.wids) && claims.wids.includes(globalAdministrator))
+      const companyClaimExpires = selfOnboarding && canRegisterCompany
         ? Math.min(claims.exp * 1000, Date.now() + 600_000) : undefined
       return {
         client,
