@@ -1,6 +1,6 @@
 import { accessPolicy, activeCompanyAdmin, activeVerificationOrchestration, adminCompanies, first, scope } from './access.mjs'
 import {
-  companyDetails, createCompany, membership, notFound, orchestrationDetails, orchestrationVersion, platformOnly,
+  approveCompany, companyDetails, createCompany, membership, notFound, orchestrationDetails, orchestrationVersion, platformOnly,
   platformSettings, saveMapping, saveMembership, saveOrchestration, setAccountStatus, updateCompany, uuid,
 } from './actions.mjs'
 import { agentSchema, choice, decoded, fail, isAuthenticationOrchestration, object, permitted, preview, readOrchestrationConfig, string, toolPattern, validateInWorker } from './config.mjs'
@@ -96,7 +96,7 @@ export function administration(db, { readBody, send, env = process.env }) {
       else if (action === 'mapping' && !read) {
         platformOnly(actor)
         result = await saveMapping(db, actor, company, await body())
-      }
+      } else if (action === 'approve' && !read) result = await approveCompany(db, actor, company, await body())
     } else {
       company = await scope(query, actor, companyInput, !read || !!rawId)
       if (section === 'overview' && !rawId && read) result = await statistics(query, company, actor.superAdmin)

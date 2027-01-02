@@ -1,8 +1,38 @@
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
-import { decoded, defaultVerificationOrchestration, fail, uuidPattern } from './config.mjs'
+import { decoded, defaultVerificationOrchestration, fail, slugPattern, string, uuidPattern } from './config.mjs'
 
 const hash = value => createHash('sha256').update(value).digest()
 export const first = async (query, sql, args = []) => (await query(sql, args))[0]
+
+export const partnerCompanyEligible = `c.active = 1 AND c.customer_chat_enabled = 1 AND EXISTS (
+  SELECT 1 FROM memberships m JOIN users u ON u.id = m.user_id
+  WHERE m.company_id = c.id AND m.role = 'company_admin' AND m.active = 1 AND u.active = 1 AND u.tenant_id = t.tenant_id
+)`
+
+async function partnerCompany(db, condition, value) {
+  if (!db) fail('Company selection is temporarily unavailable.', 503)
+  const company = await first(db.query, `SELECT c.id, c.name, c.slug FROM companies c
+    JOIN company_tenants t ON t.company_id = c.id WHERE ${condition} AND ${partnerCompanyEligible}`, [value])
+  if (!company) fail('This company is unavailable for partner access. Choose a participating company.', 403)
+  return company
+}
+
+export async function selectPartnerCompany(db, session, body, workspaceId) {
+  if (!session?.partner) fail('Sign in as a vendor or customer to select a company.', 401)
+  const slug = string(body?.slug, 'company slug', 100, true, slugPattern)
+  const company = await partnerCompany(db, 'c.slug = ?', slug)
+  if (session.company?.id !== company.id) {
+    session.chats.clear()
+    delete session.jde
+    delete session.jdeAuthentication
+    delete session.jdeControl
+    delete session.orderContexts
+    session.workspaceId = workspaceId
+  }
+  session.company = company
+  session.agentCaller = { ...session.partner, companyId: company.id }
+  return company
+}
 
 export async function activeVerificationOrchestration(query, company, endpoint) {
   const candidates = await query(`SELECT DISTINCT endpoint FROM orchestrations WHERE company_id = ?
@@ -14,7 +44,10 @@ export async function activeVerificationOrchestration(query, company, endpoint) 
 }
 
 export async function requireChatAuthentication(db, session) {
-  const company = await requireWorkspaceAccess(db, session)
+  if (session?.partner && !session.company) fail('Choose a company before verifying your JDE account.', 403)
+  const company = session?.partner
+    ? (await partnerCompany(db, 'c.id = ?', session.company.id)).id
+    : await requireWorkspaceAccess(db, session)
   const mapping = await first(db.query, "SELECT jde_connection FROM connector_mappings WHERE company_id = ? AND status = 'configured'", [company])
   const connection = decoded(mapping?.jde_connection)
   const orchestration = await activeVerificationOrchestration(db.query, company, connection?.verificationOrchestration)

@@ -1,4 +1,4 @@
-import { first } from './access.mjs'
+import { first, partnerCompanyEligible } from './access.mjs'
 import { choice, decoded, fail, string, uuidPattern } from './config.mjs'
 
 export function page(params) {
@@ -39,8 +39,21 @@ function search(params, where, columns) {
 export function companies(query, params) {
   const where = filters()
   search(params, where, ['c.name', 'c.slug'])
-  return listing(query, params, 'companies c LEFT JOIN connector_mappings m ON m.company_id = c.id',
-    'c.id, c.name, c.slug, c.active, c.updated_at, m.status AS connector_status', where, 'c.name, c.id')
+  return listing(query, params, `companies c LEFT JOIN connector_mappings m ON m.company_id = c.id
+    LEFT JOIN company_onboarding_requests r ON r.company_id = c.id`,
+    `c.id, c.name, c.slug, c.active, c.updated_at, m.status AS connector_status,
+    CASE WHEN r.approved_at IS NOT NULL OR r.company_id IS NULL THEN NULL
+      WHEN r.submitted_at IS NOT NULL THEN 'pending' ELSE 'connection' END AS onboarding_status`,
+    where, "CASE WHEN r.submitted_at IS NOT NULL AND r.approved_at IS NULL THEN 0 ELSE 1 END, c.name, c.id")
+}
+
+export async function customerChatCompanies(query, params) {
+  if ((params.get('q') ?? '').trim().length < 2) return []
+  const where = filters()
+  search(params, where, ['c.name', 'c.slug'])
+  const rows = await query(`SELECT c.name, c.slug FROM companies c JOIN company_tenants t ON t.company_id = c.id
+    ${where.sql} AND ${partnerCompanyEligible} ORDER BY c.name, c.slug LIMIT 20`, where.args)
+  return rows.map(({ name, slug }) => ({ name, slug }))
 }
 
 export function orchestrations(query, params, company) {

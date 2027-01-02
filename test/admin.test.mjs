@@ -3,10 +3,12 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
-import { requireChatAuthentication, requireWorkspaceAccess } from '../src/admin/access.mjs'
+import { requireChatAuthentication, requireWorkspaceAccess, selectPartnerCompany } from '../src/admin/access.mjs'
 import { administration } from '../src/admin/api.mjs'
+import { companyOnboarding, onboardCompany, submitCompanyOnboarding } from '../src/admin/actions.mjs'
 import { configuration, importOperations, preview, schema, validateInWorker } from '../src/admin/config.mjs'
 import { recordExecution } from '../src/admin/execution-log.mjs'
+import { customerChatCompanies } from '../src/admin/queries.mjs'
 import { microsoft } from '../src/microsoft.mjs'
 
 const tenantId = randomUUID()
@@ -36,7 +38,7 @@ async function fixture(t) {
   const sqlite = new DatabaseSync(':memory:')
   t.after(() => sqlite.close())
   // Run the same tables and constraints with the engine-specific syntax translated for this test.
-  for (const migration of ['001_admin.sql', '002_company_tenants.sql', '003_company_jde_connection.sql']) {
+  for (const migration of ['001_admin.sql', '002_company_tenants.sql', '003_company_jde_connection.sql', '004_company_customer_chat.sql', '006_company_onboarding_requests.sql']) {
     const sql = await readFile(new URL('../migrations/' + migration, import.meta.url), 'utf8')
     sqlite.exec(sql.replace(/^\s*KEY \w+ \([^\n]+\),\r?\n/gm, '').replaceAll('CURRENT_TIMESTAMP(3)', 'CURRENT_TIMESTAMP'))
   }
@@ -73,6 +75,56 @@ test('admin-only Microsoft sign-in does not require a Copilot Studio scope', () 
   const request = identity.signInUrl({ getAuthCodeUrl: options => options }, { state: 'state', challenge: 'challenge', nonce: 'nonce' })
   assert.deepEqual(request.scopes, ['https://graph.microsoft.com/User.Read'])
   assert.equal(request.extraScopesToConsent, undefined)
+})
+
+test('self-service onboarding gates tenant access on credential handoff and super admin approval', async t => {
+  const db = await fixture(t)
+  const platform = session('Platform')
+  const requester = session('TenantAdmin')
+  const colleague = session('Colleague')
+  const customerTenant = randomUUID()
+  requester.microsoftIdentity.tenantId = colleague.microsoftIdentity.tenantId = customerTenant
+  colleague.microsoftIdentity.userType = 'Member'
+  requester.companyClaimExpires = Date.now() + 60_000
+  const handle = administration(db, {
+    env: { NEXUS_SUPER_ADMINS: tenantId + ':' + platform.microsoftIdentity.objectId },
+    readBody: req => req.body, send: (_res, _status, data) => data,
+  })
+  const call = (identity, path, body) => handle({ headers: {}, method: body ? 'POST' : 'GET', body }, {},
+    new URL('/api/admin/' + path, 'http://localhost'), identity)
+
+  assert.equal(await companyOnboarding(db, colleague), 'requiresAdmin')
+  await assert.rejects(onboardCompany(db, colleague, { name: 'Other', slug: 'other', companyClaimExpires: Date.now() + 60000 }), { status: 403 })
+  assert.equal(await companyOnboarding(db, requester), 'register')
+  const company = await onboardCompany(db, requester, { name: 'New Tenant', slug: 'new-tenant', tenantId })
+  assert.equal(await companyOnboarding(db, requester), 'connection')
+  assert.equal(await companyOnboarding(db, colleague), 'awaitingConnection')
+  await assert.rejects(onboardCompany(db, requester, { name: 'Duplicate', slug: 'duplicate' }), { status: 409 })
+  await assert.rejects(requireWorkspaceAccess(db, colleague), { status: 403 })
+  const path = 'companies/' + company.id
+  await assert.rejects(call(platform, path, { name: company.name, active: true }), /Approve the company/)
+  await assert.rejects(call(platform, path + '/approve', { connectorReady: true }), /submit the connection/)
+  const vaultUrl = 'https://vault.example.test/company/connection'
+  const orchestratorUrl = 'https://jde.example.test/orchestrator'
+  await assert.rejects(submitCompanyOnboarding(db, colleague, { orchestratorUrl, credentialVaultUrl: vaultUrl }), { status: 403 })
+  await assert.rejects(submitCompanyOnboarding(db, requester, { orchestratorUrl, credentialVaultUrl: vaultUrl + '#token' }), { status: 400 })
+  await submitCompanyOnboarding(db, requester, { orchestratorUrl, credentialVaultUrl: vaultUrl })
+  assert.equal(await companyOnboarding(db, colleague), 'pending')
+  await assert.rejects(call(requester, path), { status: 403 })
+  assert.equal((await call(platform, path)).onboarding.credential_vault_url, vaultUrl)
+  await assert.rejects(call(requester, path + '/approve', { connectorReady: true }), { status: 403 })
+  await assert.rejects(call(platform, path + '/approve', { connectorReady: true }), /configured connector/)
+  await call(platform, 'orchestrations?company=' + company.id, {
+    ...draft, endpoint: 'IT_ORCH_AuthenticateUser', toolName: 'verify_user', operation: 'authentication', permissions: { mode: 'members' },
+  })
+  await call(platform, path + '/mapping', { status: 'configured', tool: 'tenant_connector', jdeConnection: { baseUrl: orchestratorUrl } })
+  const approved = await call(platform, path + '/approve', { connectorReady: true })
+  assert.ok(approved.chatbot_ready)
+  assert.equal(approved.onboarding.credential_vault_url, null)
+  assert.equal(await companyOnboarding(db, colleague), undefined)
+  assert.equal((await call(requester, 'context')).actor.role, 'company_admin')
+  assert.equal(await requireWorkspaceAccess(db, colleague), company.id)
+  assert.equal((await call(platform, 'users?company=' + company.id)).items.find(user => user.object_id === colleague.microsoftIdentity.objectId).role, 'user')
 })
 
 test('imports Swagger JSON and OpenAPI YAML with local references and multiple operations', () => {
@@ -261,6 +313,15 @@ test('company registration gates chatbot enrollment and scopes restricted orches
   await assert.rejects(call(platform, 'companies', { ...registration, administrator: { ...enrol(administrator), objectId: 'invalid' } }), { status: 400 })
   const company = await call(platform, 'companies', { ...registration, administrator: enrol(administrator) })
   assert.equal(company.chatbot_ready, true)
+  const search = q => customerChatCompanies(db.query, new URLSearchParams({ q }))
+  assert.deepEqual(await search('company'), [])
+  await call(administrator, 'companies/' + company.id, { name: 'Company', customerChatEnabled: true })
+  assert.deepEqual(await search('COMP'), [{ name: 'Company', slug: 'company' }])
+  assert.deepEqual(await search('co%'), [])
+  assert.deepEqual(await search(''), [])
+  await call(administrator, 'companies/' + company.id, { name: 'Company', customerChatEnabled: false })
+  assert.deepEqual(await search('company'), [])
+  await call(administrator, 'companies/' + company.id, { name: 'Company', customerChatEnabled: true })
   await assert.rejects(call(platform, 'companies', { ...registration, slug: 'duplicate', administrator: enrol(administrator) }), { status: 409 })
   await assert.rejects(call(platform, 'companies/' + company.id, { name: 'Company', tenantId: outsider.microsoftIdentity.tenantId }), { status: 409 })
   await assert.rejects(requireWorkspaceAccess(db, outsider), { status: 403 })
@@ -276,6 +337,31 @@ test('company registration gates chatbot enrollment and scopes restricted orches
     permissions: { mode: 'members' },
   })
   assert.deepEqual(await requireChatAuthentication(db, allowed), { companyId: company.id, orchestration: 'IT_ORCH_VerifyCompanyUser' })
+
+  const partner = { partner: { provider: 'google', subject: 'verified-subject' }, chats: new Map() }
+  await assert.rejects(requireChatAuthentication(db, partner), /Choose a company/)
+  await assert.rejects(selectPartnerCompany(db, allowed, { slug: 'company' }, 'workspace'), { status: 401 })
+  const anotherTenant = randomUUID()
+  const otherAdmin = { ...administrator, microsoftIdentity: { tenantId: anotherTenant, objectId: randomUUID() } }
+  const otherCompany = await call(platform, 'companies', {
+    name: 'Other company', slug: 'other', tenantId: anotherTenant, administrator: enrol(otherAdmin),
+  })
+  await assert.rejects(selectPartnerCompany(db, partner, { slug: 'other' }, 'workspace'), { status: 403 })
+  await selectPartnerCompany(db, partner, { slug: 'company', companyId: otherCompany.id }, 'first-workspace')
+  assert.deepEqual(partner.agentCaller, { ...partner.partner, companyId: company.id })
+  assert.deepEqual(await requireChatAuthentication(db, partner), { companyId: company.id, orchestration: 'IT_ORCH_VerifyCompanyUser' })
+  await assert.rejects(call(partner, 'context'), { status: 401 })
+  partner.jde = { name: 'Verified partner', companyScope: 'first-company' }
+  partner.chats.set('existing', {})
+  await call(otherAdmin, 'companies/' + otherCompany.id, { name: 'Other company', customerChatEnabled: true })
+  await selectPartnerCompany(db, partner, { slug: 'other' }, 'second-workspace')
+  assert.equal(partner.workspaceId, 'second-workspace')
+  assert.equal(partner.agentCaller.companyId, otherCompany.id)
+  assert.equal(partner.jde, undefined)
+  assert.equal(partner.chats.size, 0)
+  await assert.rejects(requireChatAuthentication(db, partner), /active authentication orchestration/)
+  await call(otherAdmin, 'companies/' + otherCompany.id, { name: 'Other company', customerChatEnabled: false })
+  await assert.rejects(requireChatAuthentication(db, partner), /unavailable for partner access/)
   await assert.rejects(call(administrator, 'users' + scope, enrol(outsider)), { status: 403 })
   await call(administrator, 'users' + scope, enrol(guest))
   await requireWorkspaceAccess(db, guest)
@@ -302,6 +388,7 @@ test('company registration gates chatbot enrollment and scopes restricted orches
   await call(administrator, 'users/' + allowedRecord.id + scope, { role: 'user', active: false })
   await assert.rejects(requireWorkspaceAccess(db, allowed), { status: 403 })
   await call(platform, 'users/' + adminRecord.id + scope, { role: 'company_admin', active: false })
+  assert.deepEqual(await search('company'), [])
   await assert.rejects(requireWorkspaceAccess(db, colleague), { status: 403 })
   await assert.rejects(call(undefined, service + colleagueRecord.id, undefined, headers), { status: 403 })
 })

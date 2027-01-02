@@ -1,0 +1,1 @@
+ALTER TABLE companies ADD COLUMN customer_chat_enabled BOOLEAN NOT NULL DEFAULT FALSE;

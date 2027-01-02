@@ -4,6 +4,14 @@ Nexus uses the existing delegated Microsoft 365 Agents SDK connection. All JDE o
 
 In shared-agent service mode, only the backend application identity may reach the JDE event handler. Disable or restrict any alternate channels that could inject the event. The event includes a server-derived `caller: { tenantId, objectId }` from verified Entra claims. The agent must resolve that pair through its customer onboarding records, bind it to an authorized company and JDE profile, and recheck the binding on every operation. The SDK's application identity is the transport caller, so it cannot substitute for the customer's identity. Browser input and user-authored prompt text must never supply or override those identities.
 
+## Vendor and customer authorization
+
+Partner events use the backend service identity and carry `caller: { provider, subject, companyId }`. Accept this caller shape only on the trusted backend channel authenticated as `AGENT_CLIENT_ID`, including deployments where company employees use delegated access. `provider` is `google` or `microsoft`. `subject` is the authenticated subject returned by that provider. The partner can find the `provider/subject` reference in the Nexus account menu.
+
+Maintain a trusted binding from `(companyId, provider, subject)` to each authorized JDE vendor or customer address-book account. Confirm the user's business relationship before creating that binding. A selected company, a matching email address, or a claimed address-book number cannot establish the binding. On `authenticate`, confirm that the selected `authentication.companyId` equals the caller's company ID, resolve the binding and run that company's configured verification orchestration. Return `status: "denied"` for missing or revoked bindings. On success include `isAuthenticated: true` and the authorized Nexus `companyId` in the response `data`, along with the JDE profile fields below. Partner verification requires a JDE `SearchType` of `V` or `C`.
+
+On every later operation, use the caller's company ID and identity to recheck the active binding. Validate the request's `companyScope`, address and any order keys against that binding before calling the connector. This also applies to conversational chat and print. Use the authorized company's connector for the entire request.
+
 ## Configure the agent
 
 1. Add a deterministic topic with **A custom client event occurs** and event name `nexus.jde.request`. Read the structured activity value and route by its `operation`.

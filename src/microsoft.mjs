@@ -4,8 +4,11 @@ import {
   CopilotStudioClient,
   ScopeHelper,
 } from '@microsoft/agents-copilotstudio-client'
+import { uuidPattern } from './admin/config.mjs'
 
 const graphScopes = ['https://graph.microsoft.com/User.Read']
+const globalAdministrator = '62e90394-69f5-4237-9190-012177145e10'
+const personalAccountsTenant = '9188040d-6c67-4c5b-b112-36a304b66dad'
 
 async function graph(token, path) {
   const response = await fetch('https://graph.microsoft.com/v1.0/' + path, {
@@ -16,34 +19,46 @@ async function graph(token, path) {
   return response.json()
 }
 
-export function microsoft({ tenantId, clientId, clientSecret, connection, origin, s2s }) {
+export function microsoft({ tenantId, clientId, clientSecret, connection, partnerConnection, origin, s2s, service = s2s, selfOnboarding = false }) {
   const hostAuthority = 'https://login.microsoftonline.com/' + tenantId
-  const authority = s2s ? 'https://login.microsoftonline.com/organizations' : hostAuthority
-  const agentIdentity = s2s && new ConfidentialClientApplication({
-    auth: { clientId: s2s.clientId, clientSecret: s2s.clientSecret, authority: hostAuthority },
+  const authority = s2s || selfOnboarding ? 'https://login.microsoftonline.com/organizations' : hostAuthority
+  const agentIdentity = service && new ConfidentialClientApplication({
+    auth: { clientId: service.clientId, clientSecret: service.clientSecret, authority: hostAuthority },
   })
   const redirectUri = origin + '/auth/callback'
-  const options = connection && { ...connection, tenantId, appClientId: clientId }
-  const agentScope = options && ScopeHelper.getScopeFromSettings(new ConnectionSettings(options))
-  const invokeScope = agentScope?.replace(/\.default$/, 'CopilotStudio.Copilots.Invoke')
+  const companyOptions = connection && { ...connection, tenantId, appClientId: clientId }
+  const partnerOptions = partnerConnection && { ...partnerConnection, tenantId, appClientId: service.clientId }
+  const companyScope = companyOptions && ScopeHelper.getScopeFromSettings(new ConnectionSettings(companyOptions))
+  const partnerScope = partnerOptions && ScopeHelper.getScopeFromSettings(new ConnectionSettings(partnerOptions))
+  const invokeScope = companyScope?.replace(/\.default$/, 'CopilotStudio.Copilots.Invoke')
 
   return {
-    begin() {
-      return new ConfidentialClientApplication({ auth: { clientId, authority, clientSecret } })
+    begin(hostOnly = false) {
+      return new ConfidentialClientApplication({ auth: { clientId, authority: hostOnly ? hostAuthority : authority, clientSecret } })
     },
-    signInUrl(client, { state, challenge, nonce }) {
+    signInUrl(client, { state, challenge, nonce, hostOnly }) {
       return client.getAuthCodeUrl({
         redirectUri, state, nonce, codeChallenge: challenge, codeChallengeMethod: 'S256',
-        scopes: graphScopes, extraScopesToConsent: s2s || !invokeScope ? undefined : [invokeScope], prompt: 'select_account',
+        scopes: graphScopes, extraScopesToConsent: !s2s && (!selfOnboarding || hostOnly) && invokeScope ? [invokeScope] : undefined,
+        prompt: 'select_account',
       })
     },
-    async finish(client, { code, verifier, nonce }) {
+    async finish(client, { code, verifier, nonce, hostOnly }) {
       const result = await client.acquireTokenByCode({
         code, redirectUri, scopes: graphScopes, codeVerifier: verifier, nonce,
       })
       const callerTenant = result.tenantId?.toLowerCase()
-      const objectId = result.idTokenClaims?.oid
-      if (!result.account || (s2s
+      const claims = result.idTokenClaims
+      const objectId = claims?.oid
+      const validOrganization = uuidPattern.test(callerTenant) && callerTenant !== personalAccountsTenant &&
+        typeof objectId === 'string' && uuidPattern.test(objectId) &&
+        typeof claims.tid === 'string' && claims.tid.toLowerCase() === callerTenant &&
+        claims.iss === `https://login.microsoftonline.com/${callerTenant}/v2.0` &&
+        typeof claims.aud === 'string' && claims.aud.toLowerCase() === clientId.toLowerCase() &&
+        Number.isFinite(claims.exp) && claims.exp * 1000 > Date.now()
+      if (!result.account || (selfOnboarding
+        ? !validOrganization || (hostOnly && callerTenant !== tenantId.toLowerCase())
+        : s2s
         ? !s2s.tenants.includes(callerTenant) || typeof objectId !== 'string' || !objectId
         : callerTenant !== tenantId.toLowerCase())) {
         throw Object.assign(new Error('Microsoft returned an unexpected account or tenant.'), { errorCode: 'unexpected_identity' })
@@ -59,10 +74,13 @@ export function microsoft({ tenantId, clientId, clientSecret, connection, origin
       const org = organization.status === 'fulfilled' ? organization.value.value?.[0] : undefined
       const domain = org?.verifiedDomains?.find(domain => domain.isDefault)?.name ??
         org?.verifiedDomains?.find(domain => domain.isInitial)?.name
+      const companyClaimExpires = selfOnboarding && Array.isArray(claims.wids) && claims.wids.includes(globalAdministrator)
+        ? Math.min(claims.exp * 1000, Date.now() + 600_000) : undefined
       return {
         client,
         account: result.account,
         microsoftIdentity: { tenantId: callerTenant, objectId, userType: me.userType },
+        companyClaimExpires,
         ...(s2s ? { agentCaller: { tenantId: callerTenant, objectId } } : {}),
         profile: {
           name: me.displayName || result.account.name || result.account.username,
@@ -82,14 +100,21 @@ export function microsoft({ tenantId, clientId, clientSecret, connection, origin
       return url.href
     },
     async turn(session, conversation, input) {
+      const options = session.partner ? partnerOptions : companyOptions
+      const agentScope = session.partner ? partnerScope : companyScope
       if (!options) throw Object.assign(new Error('Connect Copilot Studio to use the agent.'), { status: 503 })
+      const useService = Boolean(s2s || session.partner)
+      if (useService && !agentIdentity) throw Object.assign(new Error('Configure the agent service connection for partner access.'), { status: 503 })
       let token
       try {
-        token = agentIdentity
+        token = useService
           ? await agentIdentity.acquireTokenByClientCredential({ scopes: [agentScope] })
           : await session.client.acquireTokenSilent({ account: session.account, scopes: [agentScope] })
       } catch (error) {
         if (error instanceof InteractionRequiredAuthError) {
+          if (selfOnboarding && !useService) {
+            throw Object.assign(new Error('Reconnect your Microsoft work account to grant access to the agent.'), { status: 428 })
+          }
           throw Object.assign(new Error('Sign in again to renew access to the agent.'), { status: 401 })
         }
         throw error

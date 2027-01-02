@@ -29,8 +29,10 @@ export async function companyDetails(query, actor, id) {
     LEFT JOIN company_tenants t ON t.company_id = c.id WHERE c.id = ?`, [id])
   if (!info) notFound('Company not found.')
   const mapping = actor.superAdmin ? await first(query, 'SELECT tool, status, jde_connection FROM connector_mappings WHERE company_id = ?', [id]) : undefined
+  const onboarding = actor.superAdmin ? await first(query, `SELECT r.requested_at, r.submitted_at, r.approved_at, r.orchestrator_url,
+    r.credential_vault_url, u.display_name, u.email FROM company_onboarding_requests r JOIN users u ON u.id = r.requester_id WHERE r.company_id = ?`, [id]) : undefined
   const chatbotReady = !!(info.active && info.tenant_id && await activeCompanyAdmin(query, id, info.tenant_id))
-  return { ...info, settings: decoded(info.settings), chatbot_ready: chatbotReady,
+  return { ...info, settings: decoded(info.settings), chatbot_ready: chatbotReady, onboarding,
     mapping: mapping && { tool: mapping.tool, status: mapping.status, jdeConnection: decoded(mapping.jde_connection) } }
 }
 
@@ -47,8 +49,121 @@ function companyFields(body, previous = {}) {
     description: string(body.description, 'company description', 8000, false),
     logo: string(body.logo, 'logo image', 270_000, false, body.logo ? logoPattern : undefined),
     instructions: string(body.instructions, 'company business instructions', 16000, false),
+    customer_chat_enabled: own(body, 'customerChatEnabled')
+      ? boolean(body.customerChatEnabled, 'Customer chat access') : !!previous.customer_chat_enabled,
     settings: own(body, 'settings') ? bounded(object(body.settings, 'Company preferences'), 'Company preferences') : previous.settings ?? {},
   }
+}
+
+function insertCompany(query, id, slug, info, active) {
+  return query('INSERT INTO companies (id, slug, name, description, logo, instructions, active, customer_chat_enabled, settings) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    [id, slug, info.name, info.description, info.logo, info.instructions, active, info.customer_chat_enabled, json(info.settings)])
+}
+
+export async function companyOnboarding(db, session) {
+  const tenant = session?.microsoftIdentity?.tenantId
+  if (!db || !tenant) return
+  const registered = await first(db.query, `SELECT r.company_id AS request_id, r.submitted_at, r.approved_at, u.object_id, u.active
+    FROM company_tenants t LEFT JOIN company_onboarding_requests r ON r.company_id = t.company_id
+    LEFT JOIN users u ON u.id = r.requester_id WHERE t.tenant_id = ?`, [tenant])
+  if (registered) {
+    if (!registered.request_id || registered.approved_at) return
+    if (registered.submitted_at) return 'pending'
+    return registered.active && registered.object_id === session.microsoftIdentity.objectId.toLowerCase() ? 'connection' : 'awaitingConnection'
+  }
+  return session.companyClaimExpires > Date.now() ? 'register' : 'requiresAdmin'
+}
+
+export async function onboardCompany(db, session, body) {
+  const identity = session?.microsoftIdentity
+  if (!identity) fail('Sign in through Company sign-in to add your company.', 401)
+  if (!db) fail('Company registration is temporarily unavailable.', 503)
+  if (!(session.companyClaimExpires > Date.now())) fail('Sign in again as an Entra Global Administrator to add your company.', 403)
+  const tenant = uuid(identity.tenantId, 'Entra tenant ID')
+  const objectId = uuid(identity.objectId, 'Entra object ID')
+  const info = companyFields({ name: body?.name })
+  const slug = string(body?.slug, 'company slug', 100, true, slugPattern)
+  const id = randomUUID()
+  const email = (session.profile?.email || '').slice(0, 254)
+  const name = (session.profile?.name || 'Company administrator').slice(0, 160)
+  try {
+    return await db.transaction(async query => {
+      // The unique tenant mapping rolls back the company and membership on concurrent claims.
+      await insertCompany(query, id, slug, info, false)
+      await registerTenant(query, id, tenant)
+      const account = await first(query, 'SELECT id, active FROM users WHERE tenant_id = ? AND object_id = ? FOR UPDATE', [tenant, objectId])
+      if (account && !account.active) fail('Your Nexus account is inactive.', 403)
+      const user = account?.id ?? randomUUID()
+      if (!account) await query('INSERT INTO users (id, tenant_id, object_id, email, display_name, active) VALUES (?, ?, ?, ?, ?, 1)',
+        [user, tenant, objectId, email, name])
+      await query(`INSERT INTO memberships (company_id, user_id, role, active, email, display_name, jde_identity)
+        VALUES (?, ?, 'company_admin', 1, ?, ?, '{}')`, [id, user, email, name])
+      await query('INSERT INTO company_onboarding_requests (company_id, requester_id) VALUES (?, ?)', [id, user])
+      await audit(query, { id: user }, id, 'company.onboarding_started', 'company', id, 'Registered a company and appointed its first administrator pending approval.', { tenantId: tenant })
+      return { id, name: info.name, slug }
+    })
+  } catch (error) {
+    if (error.code === 'ER_DUP_ENTRY' || error.code === 'ER_LOCK_DEADLOCK' || error.code === 'ER_LOCK_WAIT_TIMEOUT') {
+      if (await first(db.query, 'SELECT company_id FROM company_tenants WHERE tenant_id = ?', [tenant])) {
+        fail('This Entra tenant is already registered. Reload to open its workspace.', 409)
+      }
+      if (await first(db.query, 'SELECT id FROM companies WHERE slug = ?', [slug])) fail('That company slug is in use. Choose another.', 409)
+      fail('Company registration is busy. Try again shortly.', 409)
+    }
+    throw error
+  }
+}
+
+export async function submitCompanyOnboarding(db, session, body) {
+  if (!session?.microsoftIdentity) fail('Sign in through Company sign-in to submit the connection details.', 401)
+  if (!db) fail('Company registration is temporarily unavailable.', 503)
+  const { tenantId, objectId } = session.microsoftIdentity
+  const orchestrator = jdeBaseUrl(body?.orchestratorUrl, 'Orchestrator base URL')
+  if (!orchestrator) fail('Enter the Orchestrator base URL.')
+  const vault = URL.parse(string(body?.credentialVaultUrl, 'credential vault link', 2048))
+  if (vault?.protocol !== 'https:' || vault.username || vault.password || vault.search || vault.hash) {
+    fail('Enter an HTTPS link to the vault entry without a share token or URL parameters.')
+  }
+  await db.transaction(async query => {
+    const tenant = await first(query, 'SELECT company_id FROM company_tenants WHERE tenant_id = ?', [tenantId.toLowerCase()])
+    if (!tenant) fail('Register your company first.', 403)
+    const company = tenant.company_id
+    await first(query, 'SELECT id FROM companies WHERE id = ? FOR UPDATE', [company])
+    const request = await first(query, `SELECT r.requester_id, r.submitted_at, u.active, m.role, m.active AS membership_active
+      FROM company_onboarding_requests r JOIN users u ON u.id = r.requester_id
+      JOIN memberships m ON m.company_id = r.company_id AND m.user_id = u.id
+      WHERE r.company_id = ? AND u.tenant_id = ? AND u.object_id = ?`, [company, tenantId.toLowerCase(), objectId.toLowerCase()])
+    if (!request?.active || request.role !== 'company_admin' || !request.membership_active) {
+      fail('The company administrator who registered the tenant must submit the connection details.', 403)
+    }
+    if (request.submitted_at) return
+    await query(`UPDATE company_onboarding_requests SET orchestrator_url = ?, credential_vault_url = ?,
+      submitted_at = CURRENT_TIMESTAMP(3) WHERE company_id = ?`, [orchestrator, vault.href, company])
+    await audit(query, { id: request.requester_id }, company, 'company.onboarding_submitted', 'company', company, 'Submitted the company connection details for approval.')
+  })
+}
+
+export function approveCompany(db, actor, company, body) {
+  platformOnly(actor)
+  if (body?.connectorReady !== true) fail('Confirm that you copied the company’s connector and created and tested its connection.')
+  return tenantWrite(db, actor, company, async query => {
+    const request = await first(query, 'SELECT requester_id, submitted_at, approved_at FROM company_onboarding_requests WHERE company_id = ?', [company])
+    if (!request) notFound('Company onboarding request not found.')
+    if (request.approved_at) return companyDetails(query, actor, company)
+    if (!request.submitted_at) fail('The company administrator must submit the connection details first.', 409)
+    const tenant = await first(query, 'SELECT tenant_id FROM company_tenants WHERE company_id = ?', [company])
+    if (!tenant || !await activeCompanyAdmin(query, company, tenant.tenant_id)) fail('The company needs an active administrator.', 409)
+    const mapping = await first(query, "SELECT tool, jde_connection FROM connector_mappings WHERE company_id = ? AND status = 'configured'", [company])
+    const connection = decoded(mapping?.jde_connection)
+    if (!mapping?.tool || !connection?.baseUrl || !await activeVerificationOrchestration(query, company, connection.verificationOrchestration)) {
+      fail('Save a configured connector and Orchestrator base URL, and enable the company’s verification orchestration before approval.', 409)
+    }
+    await query(`UPDATE company_onboarding_requests SET approved_by = ?, approved_at = CURRENT_TIMESTAMP(3),
+      credential_vault_url = NULL WHERE company_id = ?`, [actor.id, company])
+    await query('UPDATE companies SET active = 1, updated_at = CURRENT_TIMESTAMP(3) WHERE id = ?', [company])
+    await audit(query, actor, company, 'company.onboarding_approved', 'company', company, 'Approved the company after verifying its connector and connection.', { requesterId: request.requester_id })
+    return companyDetails(query, actor, company)
+  })
 }
 
 export function createCompany(db, actor, body, policy) {
@@ -62,9 +177,8 @@ export function createCompany(db, actor, body, policy) {
   if (tenant && !administrator) fail('Appoint a company administrator when registering an Entra tenant.')
   if (administrator && !tenant) fail('Enter the company Entra tenant ID.')
   return db.transaction(async query => {
-    await query('INSERT INTO companies (id, slug, name, description, logo, instructions, active, settings) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-      [id, slug, info.name, info.description, info.logo, info.instructions, active, json(info.settings)])
-    await audit(query, actor, id, 'company.created', 'company', id, 'Created a company.', { active })
+    await insertCompany(query, id, slug, info, active)
+    await audit(query, actor, id, 'company.created', 'company', id, 'Created a company.', { active, customerChatEnabled: info.customer_chat_enabled })
     if (tenant && administrator) {
       await registerTenant(query, id, tenant)
       await writeMembership(query, actor, id, { ...administrator, tenantId: tenant, role: 'company_admin', active: true }, policy)
@@ -80,6 +194,7 @@ export function updateCompany(db, actor, company, body) {
     const info = companyFields(body, previous)
     const slug = own(body, 'slug') ? string(body.slug, 'company slug', 100, true, slugPattern) : previous.slug
     const active = own(body, 'active') ? boolean(body.active, 'Company status') : !!previous.active
+    if (active && previous.onboarding && !previous.onboarding.approved_at) fail('Approve the company onboarding request before activating it.', 409)
     if (own(body, 'tenantId')) {
       const tenant = uuid(body.tenantId, 'Entra tenant ID')
       if (previous.tenant_id && previous.tenant_id !== tenant) fail('This company already has a registered Entra tenant.', 409)
@@ -88,11 +203,12 @@ export function updateCompany(db, actor, company, body) {
         await audit(query, actor, company, 'company.tenant_registered', 'company', company, 'Registered the company Entra tenant.')
       }
     }
-    const fields = Object.keys(info).filter(key => !isDeepStrictEqual(info[key], previous[key]))
+    const fields = Object.keys(info).filter(key => !isDeepStrictEqual(info[key],
+      key === 'customer_chat_enabled' ? !!previous[key] : previous[key]))
     if (slug !== previous.slug) fields.push('slug')
     if (fields.length || active !== !!previous.active) {
-      await query(`UPDATE companies SET slug = ?, name = ?, description = ?, logo = ?, instructions = ?, active = ?, settings = ?,
-        updated_at = CURRENT_TIMESTAMP(3) WHERE id = ?`, [slug, info.name, info.description, info.logo, info.instructions, active, json(info.settings), company])
+      await query(`UPDATE companies SET slug = ?, name = ?, description = ?, logo = ?, instructions = ?, active = ?, customer_chat_enabled = ?, settings = ?,
+        updated_at = CURRENT_TIMESTAMP(3) WHERE id = ?`, [slug, info.name, info.description, info.logo, info.instructions, active, info.customer_chat_enabled, json(info.settings), company])
       if (fields.length) await audit(query, actor, company, 'company.updated', 'company', company, 'Updated company settings.', { fields })
       if (active !== !!previous.active) await audit(query, actor, company, active ? 'company.activated' : 'company.deactivated', 'company', company,
         active ? 'Activated a company.' : 'Deactivated a company.', { previous: !!previous.active, current: active })

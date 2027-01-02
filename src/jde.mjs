@@ -56,7 +56,7 @@ function payload(reply, operation, requestId) {
   const value = reply.results.find(result => result?.requestId === requestId && result?.operation === operation && result?.version === 1)
   if (!value) throw invalidReply()
   if (value.status === 'denied') throw fail(403, operation === 'authenticate'
-    ? 'Your Microsoft account could not be matched to an authorized JDE account.'
+    ? 'Your sign-in could not be matched to an authorized JDE account for this company.'
     : 'Your JDE account is not authorized for this request.')
   if (value.status === 'failed') throw fail(502, 'JDE could not complete the request.', 'jde_execution_failed')
   if (value.status !== 'ok' || !object(value.data)) throw invalidReply()
@@ -73,13 +73,19 @@ export async function verifyJde(agent, session, authentication) {
   const request = requestEvent(requestId, 'authenticate', {}, undefined, undefined, session.agentCaller)
   if (authentication) request.value.authentication = authentication
   const reply = await agent.turn(session, control, request)
-  const profile = normalizedProfile(payload(reply, 'authenticate', requestId))
+  const data = payload(reply, 'authenticate', requestId)
+  if ((Object.hasOwn(data, 'isAuthenticated') && data.isAuthenticated !== true) ||
+      (session.partner && (data.isAuthenticated !== true || !authentication ||
+        data.companyId !== authentication.companyId || !['V', 'C'].includes(text(data.SearchType)?.toUpperCase())))) {
+    throw fail(403, 'Your sign-in could not be matched to an authorized JDE account for this company.')
+  }
+  const profile = normalizedProfile(data)
   if (session.jde) session.chats?.clear()
   session.jde = profile
   session.jdeAuthentication = authentication
   session.jdeControl = control
   session.orderContexts = new Map()
-  session.printRequests = new Map()
+  if (!session.partner || !session.printRequests) session.printRequests = new Map()
   return publicJde(profile)
 }
 
@@ -224,7 +230,8 @@ export async function actionJde(agent, session, body) {
     }
   }
   if (body.confirmed !== true) throw fail(400, 'Confirm the print request before submitting it.')
-  const printKey = JSON.stringify([category, order.orderNumber, order.orderType, order.orderCompany])
+  const partnerScope = session.partner ? [session.company.id, profile.companyScope, profile.addressNumber] : []
+  const printKey = JSON.stringify([...partnerScope, category, order.orderNumber, order.orderType, order.orderCompany])
   const previous = session.printRequests.get(printKey)
   if (previous?.result) return previous.result
   if (previous) throw fail(409, 'This print request is already submitted or its outcome is unknown. Check with your print administrator.')

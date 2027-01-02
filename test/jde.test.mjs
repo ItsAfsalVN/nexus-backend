@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { ConfidentialClientApplication } from '@azure/msal-node'
 import { actionJde, chatJde, publicJde, requireJde, verifyJde } from '../src/jde.mjs'
 import { microsoft } from '../src/microsoft.mjs'
 
@@ -69,6 +70,33 @@ test('verification sends the server-selected company orchestration and rejects s
   assert.equal(requests.length, 1)
   assert.throws(() => requireJde(session, { ...authentication, orchestration: 'IT_ORCH_VerifyOtherUser' }), { status: 403 })
   assert.equal(requireJde(session, authentication).addressNumber, identity.AddressNumber)
+})
+
+test('JDE authentication rejects an explicit no-match response even when execution succeeds', async () => {
+  const { agent, session } = fixture({ authenticate: () => ok({ ...identity, isAuthenticated: false }) })
+  await assert.rejects(verifyJde(agent, session), { status: 403 })
+  assert.equal(session.jde, undefined)
+})
+
+test('partner verification requires an affirmative vendor or customer match in the selected company', async () => {
+  const authentication = { companyId: 'company-a', orchestration: 'IT_ORCH_VerifyCompanyUser' }
+  for (const reply of [identity, { ...identity, isAuthenticated: true, companyId: 'company-b' },
+    { ...identity, SearchType: 'E', isAuthenticated: true, companyId: 'company-a' }]) {
+    const { agent, session } = fixture({ authenticate: () => ok(reply) })
+    session.partner = { provider: 'google', subject: 'account-id' }
+    await assert.rejects(verifyJde(agent, session, authentication), { status: 403 })
+    assert.throws(() => requireJde(session), { status: 403 })
+  }
+  const { agent, session, requests } = fixture({
+    authenticate: () => ok({ ...identity, isAuthenticated: true, companyId: authentication.companyId }),
+  })
+  session.partner = { provider: 'google', subject: 'account-id' }
+  session.agentCaller = { ...session.partner, companyId: authentication.companyId }
+  assert.equal((await verifyJde(agent, session, authentication)).group, 'C')
+  await actionJde(agent, session, { operation: 'account' })
+  assert.deepEqual(requests[1].caller, session.agentCaller)
+  assert.equal(requests[1].companyScope, identity.companyScope)
+  assert.throws(() => requireJde(session, { ...authentication, companyId: 'company-b' }), { status: 403 })
 })
 
 test('V, C and Other are display groups and no permission is inferred from SearchType', async () => {
@@ -240,6 +268,39 @@ test('the installed Agents SDK transports custom request and typed result activi
   assert.equal(result.group, 'C')
 })
 
+test('partner verification calls the dedicated agent with the application token', async context => {
+  const tenantId = '11111111-1111-1111-1111-111111111111'
+  const partner = { provider: 'microsoft', subject: 'verified-subject' }
+  const authentication = { companyId: 'company-a', orchestration: 'IT_ORCH_VerifyCompanyUser' }
+  const agent = microsoft({
+    tenantId, clientId: tenantId, clientSecret: 'web-fixture', origin: 'http://localhost:5173',
+    connection: { directConnectUrl: 'https://example.00.environment.api.powerplatform.com/copilotstudio/company/conversations' },
+    partnerConnection: { directConnectUrl: 'https://example.00.environment.api.powerplatform.com/copilotstudio/partner/conversations' },
+    service: { clientId: '22222222-2222-2222-2222-222222222222', clientSecret: 'agent-fixture' },
+  })
+  const token = context.mock.method(ConfidentialClientApplication.prototype, 'acquireTokenByClientCredential',
+    async () => ({ accessToken: 'application-fixture' }))
+  context.mock.method(globalThis, 'fetch', async (url, init) => {
+    const path = new URL(url).pathname
+    assert.match(path, /\/copilotstudio\/partner\//)
+    assert.equal(new Headers(init.headers).get('authorization'), 'Bearer application-fixture')
+    const headers = { 'Content-Type': 'text/event-stream' }
+    if (path.endsWith('/conversations')) {
+      return new Response('event: activity\ndata: {"type":"event","conversation":{"id":"partner-conversation"}}\n\nevent: end\ndata: {}\n\n', { headers })
+    }
+    const { activity } = JSON.parse(init.body)
+    const { operation, requestId, caller } = activity.value
+    assert.equal(operation, 'authenticate')
+    assert.deepEqual(caller, { ...partner, companyId: authentication.companyId })
+    const data = { ...identity, isAuthenticated: true, companyId: authentication.companyId }
+    const result = JSON.stringify({ type: 'event', name: 'nexus.jde.result', value: { operation, requestId, version: 1, ...ok(data) } })
+    return new Response('event: activity\ndata: ' + result + '\n\nevent: end\ndata: {}\n\n', { headers })
+  })
+  const session = { partner, agentCaller: { ...partner, companyId: authentication.companyId } }
+  assert.equal((await verifyJde(agent, session, authentication)).group, 'C')
+  assert.equal(token.mock.callCount(), 1)
+})
+
 test('shared-agent sign-in rejects unenrolled tenant claims and forwards only verified caller context', async context => {
   const host = '11111111-1111-1111-1111-111111111111'
   const customer = '22222222-2222-2222-2222-222222222222'
@@ -261,4 +322,21 @@ test('shared-agent sign-in rejects unenrolled tenant claims and forwards only ve
   const { agent, requests } = fixture()
   await verifyJde(agent, session)
   assert.deepEqual(requests[0].caller, { tenantId: customer, objectId })
+})
+
+test('company self-service accepts a new Entra tenant and requires a verified Global Administrator claim to register', async context => {
+  const host = '11111111-1111-1111-1111-111111111111'
+  const customer = '22222222-2222-2222-2222-222222222222'
+  const objectId = '33333333-3333-3333-3333-333333333333'
+  const provider = microsoft({ tenantId: host, clientId: host, clientSecret: 'fixture', origin: 'http://localhost:5173', selfOnboarding: true })
+  context.mock.method(globalThis, 'fetch', async () => Response.json({}))
+  const claims = { tid: customer, iss: `https://login.microsoftonline.com/${customer}/v2.0`, aud: host, oid: objectId,
+    exp: Date.now() / 1000 + 3600, nonce: 'verified' }
+  const finish = (extra = {}, hostOnly = false) => provider.finish({ async acquireTokenByCode() {
+    return { tenantId: customer, idTokenClaims: { ...claims, ...extra }, account: { username: 'fixture@example.test' }, accessToken: 'fixture' }
+  } }, { code: 'fixture', verifier: 'fixture', nonce: 'verified', hostOnly })
+  assert.equal((await finish()).companyClaimExpires, undefined)
+  assert.ok((await finish({ wids: ['62e90394-69f5-4237-9190-012177145e10'] })).companyClaimExpires > Date.now())
+  await assert.rejects(finish({ iss: 'https://login.microsoftonline.com/unrelated/v2.0' }), { errorCode: 'unexpected_identity' })
+  await assert.rejects(finish({}, true), { errorCode: 'unexpected_identity' })
 })
